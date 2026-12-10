@@ -8,7 +8,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "tools", "check_flows.py")
-FIELDS = ("ServiceType",)
+FIELDS = ("ServiceType", "ProductCategory", "DeviceName")
 OUT_OF_SCOPE = "サービス範囲外"
 CUSTOMER_FIELDS = ("CustomerName", "CustomerPhone", "CustomerEmail")
 
@@ -69,7 +69,8 @@ SCREENPOP = {
     ],
     "Metadata": {"ActionMetadata": {"x": {}, "y": {}}},
 }
-HAIKU = "anthropic.claude-haiku-4-5"
+HAIKU = "anthropic.claude-haiku-5-5"
+HAIKU_FALLBACK = "anthropic.claude-haiku-4-5"
 CONT = {"conditions": [{"left": {"type": "node_status"}, "operator": "eq",
                         "right": {"type": "constant", "value": "continuation"}}]}
 
@@ -79,7 +80,8 @@ def gj_edge(i, target):
                                               "operator": "eq", "right": {"type": "constant", "value": i}}]}
 
 
-# Minimal valid chain: start -> generative_journey (3 exits) -> generative_text -> escalate;
+# Minimal valid chain: start -> generative_journey (3 exits) -> one generative_text per field
+# (n3 -> n4 -> n5) -> escalate;
 # the outOfScope exit goes to its own escalate node n8 that sets the out-of-scope ServiceType.
 ACXD = {"nodes": {
     "n1": {"nodeId": "n1", "type": "start", "childNodes": [{"nodeId": "n2"}]},
@@ -91,6 +93,12 @@ ACXD = {"nodes": {
            "childNodes": [gj_edge(0, "n3"), gj_edge(1, "n3"), gj_edge(2, "n8")]},
     "n3": {"nodeId": "n3", "type": "generative_text",
            "metadata": {"generativeText": {"name": FIELDS[0], "modelType": HAIKU, "prompt": "p"}},
+           "childNodes": [{"nodeId": "n4"}]},
+    "n4": {"nodeId": "n4", "type": "generative_text",
+           "metadata": {"generativeText": {"name": FIELDS[1], "modelType": HAIKU, "prompt": "p"}},
+           "childNodes": [{"nodeId": "n5"}]},
+    "n5": {"nodeId": "n5", "type": "generative_text",
+           "metadata": {"generativeText": {"name": FIELDS[2], "modelType": HAIKU, "prompt": "p"}},
            "childNodes": [{"nodeId": "n6"}]},
     "n8": {"nodeId": "n8", "type": "escalate",
            "metadata": {"stateModifications": [
@@ -264,6 +272,21 @@ class CheckFlowsTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("user_input", r.stdout)
 
+    def test_mixed_models_rejected(self):
+        # Every generative node must use the same model (5.5, or the 4.5 fallback everywhere).
+        a = copy.deepcopy(ACXD)
+        a["nodes"]["n3"]["metadata"]["generativeText"]["modelType"] = HAIKU_FALLBACK
+        r = self.run_checker(acxd=a)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("different models", r.stdout)
+
+    def test_fallback_model_everywhere_ok(self):
+        a = copy.deepcopy(ACXD)
+        a["nodes"]["n2"]["metadata"]["generativeJourney"]["modelType"] = HAIKU_FALLBACK
+        for n in ("n3", "n4", "n5"):
+            a["nodes"][n]["metadata"]["generativeText"]["modelType"] = HAIKU_FALLBACK
+        r = self.run_checker(acxd=a)
+        self.assertEqual(r.returncode, 0, r.stdout)
     def test_non_haiku_model(self):
         for node, key in (("n2", "generativeJourney"), ("n3", "generativeText")):
             a = copy.deepcopy(ACXD)

@@ -1,6 +1,6 @@
 # ACXD 东芝生活家電ご相談センター 自助受理 + Agent Workspace 弹屏
 
-一套 Python 部署脚本：用 Amazon Connect **Agentic CX Designer（ACXD）** 做东芝生活家電ご相談センター的语音自助受理：Generative Journey 从对话中识别 **ご用件**（お問合せ / 修理受付 / 修理キャンセル / 訪問日変更，以及 SMS / オペレーター / Callback 的对应方式）与製品カテゴリ，Generative Text 把ご用件提取为 **ServiceType**，转人工时在 agent workspace 弹出 Detail 视图显示它；范围外的来电播报提示后挂断。入站流还会按来电号码查询 **Customer Profiles**，弹屏在 ServiceType 之前显示客户的 **姓名**、**来电号码** 和 **邮箱**（见“客户资料弹屏”）。对话语言只有 **日语（ja-JP）**：ACXD 提示词、Connect 提示语（agentic voice `AIKO`）和弹屏标签都是日语。弹屏的实现方式参考了 [photosphere/connect-cdk-voice-channel](https://github.com/photosphere/connect-cdk-voice-channel/blob/main/examples/flows/ivr_survey_screenpop_flow.json) 中的 `ivr_survey_screenpop_flow.json` 与 `screenpop_message_flow.json`。
+一套 Python 部署脚本：用 Amazon Connect **Agentic CX Designer（ACXD）** 做东芝生活家電ご相談センター的语音自助受理：Generative Journey 从对话中识别 **ご用件**（お問合せ / 修理受付 / 修理キャンセル / 訪問日変更，以及 SMS / オペレーター / Callback 的对应方式）与製品カテゴリ，3 个 Generative Text 依次把ご用件提取为 **ServiceType**、把製品カテゴリ提取为 **ProductCategory**、把製品名提取为 **DeviceName**，转人工时在 agent workspace 弹出 Detail 视图显示这三项；范围外的来电播报提示后挂断。入站流还会按来电号码查询 **Customer Profiles**，弹屏在这三项之前显示客户的 **姓名**、**来电号码** 和 **邮箱**（见“客户资料弹屏”）。对话语言只有 **日语（ja-JP）**：ACXD 提示词、Connect 提示语（agentic voice `AIKO`）和弹屏标签都是日语。弹屏的实现方式参考了 [photosphere/connect-cdk-voice-channel](https://github.com/photosphere/connect-cdk-voice-channel/blob/main/examples/flows/ivr_survey_screenpop_flow.json) 中的 `ivr_survey_screenpop_flow.json` 与 `screenpop_message_flow.json`。
 
 > ⚠️ 本项目尚未在真实环境端到端部署验证（已完成只读探测与 `--preflight`，见“真实环境验证结果（只读探测）”）。Agentic CX 块的 flow-language JSON 没有公开文档，但其结构已从实网 Connect 流读出（`ConnectParticipantWithAgenticCX`，假设 A1），脚本默认按 workspaceId / applicationId / deploymentAlias 直接生成该块，不再需要控制台参考流（参考流只作为可选覆盖）。
 
@@ -132,17 +132,19 @@ ACXD API key 的来源优先级：环境变量 `ACXD_API_KEY` > `--acxd-api-key-
        │     ACXD flow AgenticCareIntake：欢迎语（ご用件をお話しください）→ Generative Journey
        │       退出条件 0 detailsCollected / 1 humanHandoff / 2 callbackRequest / 3 cancelOrReschedule
        │         → Generative Text ExtractServiceType（从对话记录提取 ServiceType，9 个值之一）
-       │         → Escalate（不播报，set-context ServiceType）
-       │       退出条件 4 outOfScope → EscalateOutOfScope（播报范围外提示，ServiceType = サービス範囲外）
-       │       不使用 User input 节点；ServiceType 经 $.AgenticCX.ContextVariables.ServiceType 回传
+       │         → Generative Text ExtractProductCategory（ProductCategory，7 个值之一，没提到时为 不明）
+       │         → Generative Text ExtractDeviceName（DeviceName，客户原话中的製品名，没提到时为 未提供）
+       │         → Escalate（不播报，set-context ServiceType / ProductCategory / DeviceName）
+       │       退出条件 4 outOfScope → EscalateOutOfScope（播报范围外提示，ServiceType = サービス範囲外，不提取另外两项）
+       │       不使用 User input 节点；三项经 $.AgenticCX.ContextVariables.<字段> 回传
        │   Default / Escalation / NoMatchingCondition ─► 05
        │   NoMatchingError ─► 08   InputTimeLimitExceeded ─► 09
-       05 写联系人属性 ServiceType
+       05 写联系人属性 ServiceType / ProductCategory / DeviceName
        15 ServiceType = サービス範囲外？是 → 0a 挂断；否 → 06 设置工作队列 → 07 转队列
        08 错误提示 / 09 超时提示 → 0a 挂断
 座席接起
   └─ screenpop 流（AgenticCare ScreenPop Flow，DefaultAgentUI 事件流）
-       ShowView（AWS 托管 Detail 视图）：AttributeBar + 表格显示 $.Attributes.<客户三项 + ServiceType>
+       ShowView（AWS 托管 Detail 视图）：AttributeBar + 表格显示 $.Attributes.<客户三项 + ServiceType / ProductCategory / DeviceName>
 ```
 
 ## 输入 guardrail（宗教 / 其他品牌）
@@ -173,7 +175,7 @@ python3 tools/acxd_test_guardrails.py --output-dir output --cases my_cases.json 
 ## 客户资料弹屏
 
 - 前提：实例已启用 Customer Profiles（默认域名形如 `amazon-connect-<INSTANCE_ALIAS>`）。块的写法（`GetCustomerProfile`、`_phone`、结果在 `$.Customer.*`、三个错误分支）取自实例中的已发布流与官方文档（A22）。
-- 顺序：弹屏共 4 项，客户姓名 / 来电号码 / 邮箱在前，ご用件（ServiceType）在后，全部可复制。调整顺序只需改 `config.SCREENPOP_FIELDS`（属性栏与表格同时生效）；`config.FIELDS` 只代表 ACXD 回传的字段。
+- 顺序：弹屏共 6 项，客户姓名 / 来电号码 / 邮箱在前，ご用件（ServiceType）/ 製品カテゴリ（ProductCategory）/ 製品名（DeviceName）在后，全部可复制。调整顺序只需改 `config.SCREENPOP_FIELDS`（属性栏与表格同时生效）；`config.FIELDS` 只代表 ACXD 回传的字段。
 - 来电号码始终取 `$.CustomerEndpoint.Address`，即使没有找到客户资料。
 - 姓名：显示“姓 名”，格式在 `acxd/messages.json` 的 `screenpop.customer.name_format`。中间保留一个空格：只有空格分隔的两个引用经过运行时验证，两个引用紧挨着（`{LastName}{FirstName}`）未经验证，校验器会拒绝。要去掉空格，先拨测确认紧挨着的引用能被解析，再放开 `flowlib.customer_name_expression` 中的检查。
 - 邮箱：优先 `EmailAddress`；不含 `@` 时改用 `BusinessEmailAddress`；都没有时显示“未提供”。`PersonalEmailAddress` 无法由该块请求，不使用。
@@ -197,10 +199,10 @@ python3 tools/acxd_test_guardrails.py --output-dir output --cases my_cases.json 
 | `deploy.py` | CLI 入口与编排（阶段、dry-run、状态文件） |
 | `acxd_client.py` | ACXD REST 客户端：API key 认证、重试策略、错误解析、分页 |
 | `flowlib.py` | 模板加载、占位符替换、流校验器、Agentic CX action 挑选与分支重建 |
-| `config.py` | 全部常量与假设 A1–A23（`FIELDS` 是 ACXD 回传字段名的唯一来源，现在只有 `ServiceType`；`CUSTOMER_FIELDS` / `SCREENPOP_FIELDS` 是客户资料字段与弹屏顺序；两输入的默认值 `DEFAULT_LANGUAGE` / `DEFAULT_QUEUE_NAME` 也在这里） |
+| `config.py` | 全部常量与假设 A1–A23（`FIELDS` 是 ACXD 回传字段名的唯一来源，现在是 `ServiceType` / `ProductCategory` / `DeviceName`，`ServiceType` 必须排第一；`CUSTOMER_FIELDS` / `SCREENPOP_FIELDS` 是客户资料字段与弹屏顺序；两输入的默认值 `DEFAULT_LANGUAGE` / `DEFAULT_QUEUE_NAME` 也在这里） |
 | `acxd/out_of_scope_flow.json` | 范围外 flow 模板（start → EscalateOutOfScope），输入 guardrail 的路由目标 |
-| `acxd/acxd_flow.json` | ACXD flow 节点模板（8 个节点：start、欢迎语、Generative Journey、重试 loop + 提示、Generative Text ExtractServiceType、Escalate、EscalateOutOfScope） |
-| `acxd/messages.json` | ja-JP 的欢迎语、Generative Journey 提示词、5 个退出条件、重试与范围外提示、ServiceType 提取提示词、guardrail 的宗教判定 prompt 与其他品牌关键词、Connect 错误提示、弹屏标签 |
+| `acxd/acxd_flow.json` | ACXD flow 节点模板（10 个节点：start、欢迎语、Generative Journey、重试 loop + 提示、Generative Text ExtractServiceType / ExtractProductCategory / ExtractDeviceName、Escalate、EscalateOutOfScope） |
+| `acxd/messages.json` | ja-JP 的欢迎语、Generative Journey 提示词、5 个退出条件、重试与范围外提示、ServiceType / ProductCategory / DeviceName 提取提示词、guardrail 的宗教判定 prompt 与其他品牌关键词、Connect 错误提示、弹屏标签 |
 | `flows/inbound_acxd_flow.json` | Connect 入站流模板 |
 | `flows/screenpop_flow.json` | Connect 弹屏流模板 |
 | `flows/fragments/agentic_cx_action.unverified.json` | 未验证的 Agentic CX 占位片段（只用于 dry-run） |
@@ -228,7 +230,7 @@ python3 tools/acxd_test_guardrails.py --output-dir output --cases my_cases.json 
 | `--acxd-deployment-alias` / `ACXD_DEPLOYMENT_ALIAS` | 已部署环境的 `deploymentAlias`（Agentic CX 块的 `Alias`，随机字符串，不是环境名），connect 阶段单独运行时使用；须匹配 `^[A-Za-z0-9_-]{1,128}$` |
 | `--reuse-acxd-application` | ACXD 阶段把 flow 部署进 `--acxd-application-id`（必须是 UUID）指定的现有应用，而不是新建 `AgenticCareSelfService`：追加 flow、把 Welcome 默认流改为本 flow，并替换该应用 `--acxd-environment` 的部署。该应用的 `languageCodes` 必须包含 `ja-JP`。与 `--phase connect` 一起使用时无效果（只告警）。见“复用现有 ACXD 应用” |
 | `--language` | 只接受 `ja-JP`（默认值，可省略）；其他值退出 2 |
-| `--name-prefix` / `NAME_PREFIX` | 资源名前缀，默认 `AgenticCare`。优先级：命令行参数 > 环境变量 `NAME_PREFIX` > 交互提示 > 默认值。必须字母开头，共 3–31 位字母或数字（`^[A-Za-z][A-Za-z0-9]{2,30}$`），保证所有派生名称合法。派生名称：ACXD flowId `<前缀>Intake` / `<前缀>OutOfScope`、Generative Journey 节点名 `<前缀>Journey`、输入 guardrail `<前缀>InputGuardrail`、ACXD 应用 `<前缀>SelfService`、Connect 流 `<前缀> ScreenPop Flow` / `<前缀> Inbound ACXD Flow`。用同一前缀重跑会更新（覆盖）这些同名资源，换新前缀会另建一套。上下文变量（`ServiceType`）及其 metadata（`/device-fault`、`device-fault-selfservice`）不随前缀变化，所有前缀共用。交互模式下未指定时会询问 |
+| `--name-prefix` / `NAME_PREFIX` | 资源名前缀，默认 `AgenticCare`。优先级：命令行参数 > 环境变量 `NAME_PREFIX` > 交互提示 > 默认值。必须字母开头，共 3–31 位字母或数字（`^[A-Za-z][A-Za-z0-9]{2,30}$`），保证所有派生名称合法。派生名称：ACXD flowId `<前缀>Intake` / `<前缀>OutOfScope`、Generative Journey 节点名 `<前缀>Journey`、输入 guardrail `<前缀>InputGuardrail`、ACXD 应用 `<前缀>SelfService`、Connect 流 `<前缀> ScreenPop Flow` / `<前缀> Inbound ACXD Flow`。用同一前缀重跑会更新（覆盖）这些同名资源，换新前缀会另建一套。上下文变量（`ServiceType` / `ProductCategory` / `DeviceName`）及其 metadata（`/device-fault`、`device-fault-selfservice`）不随前缀变化，所有前缀共用。交互模式下未指定时会询问 |
 | `--overwrite-untagged-resources`（旧名 `--overwrite-untagged-application` 仍可用） | 允许覆盖不是本脚本创建的同名 ACXD 应用 / ACXD flow / Connect 流（默认拒绝，退出 2，见“幂等重跑”的同名资源保护）。会替换这些资源的内容，优先改用 `--name-prefix` |
 | `--tts-voice` / `--tts-engine` | Connect 提示语声音，默认 `AIKO`，引擎 `connect:agentic`（Amazon Connect agentic voice）。`--tts-engine` 填 `Neural` / `Generative` / `Standard` 时改用 Amazon Polly（声音名需与之匹配） |
 | `--agentic-cx-action-file` | 可选覆盖：Agentic CX action JSON（单个 action 或完整流 JSON） |
@@ -320,7 +322,7 @@ python3 deploy.py --phase acxd --region <REGION> \
 | A3 | 已按参考应用确认：generative_text 的输出（`generativeText.name`）以 `{ServiceType:NLX.Local}` 读取 | `config.LOCAL_VAR_TEMPLATE` |
 | A4 | escalate 节点的 stateModifications 把本地变量 ServiceType 写入同名工作区上下文变量；EscalateOutOfScope 写入常量 `サービス範囲外` | `config.state_mod_set_context()` |
 | A5 | 不使用 user_input 节点：Generative Journey 接管客户的每一轮对话，5 个退出条件 `detailsCollected` / `humanHandoff` / `callbackRequest` / `cancelOrReschedule` / `outOfScope` 按 `System.gjConditionIndex` 0–4 路由 | `config.GJ_EXIT_CONDITION_NAMES`、`acxd/acxd_flow.json` |
-| A6 | 所有 Generative Journey / Generative Text 节点使用 `anthropic.claude-haiku-4-5`（取自参考流 Maintplink）；ja-JP 下 Haiku 的对话效果未经实测 | `config.GENERATIVE_MODEL_TYPE` |
+| A6 | Generative Journey、3 个 Generative Text 与 guardrail 判定都用 `anthropic.claude-haiku-5-5`（控制台应用 LifeCRouteSelfService 的实网值）。ACXD 拒绝该模型时（请求 400 且错误信息含 model / haiku，或 build FAILED 且不是语言原因），脚本打 WARN，用兜底模型 `anthropic.claude-haiku-4-5` 重写 flow 与 guardrail 并重新 build，不换区域；兜底也失败才退出 1。实际使用的模型写入 `deploy_state.json` 的 `acxd.modelType` 并显示在最终摘要中 | `config.GENERATIVE_MODEL_TYPE` / `config.GENERATIVE_MODEL_FALLBACK` |
 | A7 | 已按实网数据修正：escalate 节点带一个无 nodeId、条件为 `node_status eq continuation` 的子节点 | `acxd/acxd_flow.json` |
 | A8 | 已按实网数据修正：消息中用 `{ServiceType:NLX.Context}` 引用上下文变量 | `config.CONTEXT_VAR_MESSAGE_PLACEHOLDER` |
 | A9 | 工作区级上下文变量即 `$.AgenticCX.ContextVariables` 的来源 | `config.FLOW_SCOPED_CONTEXT_VARIABLES` |
@@ -342,11 +344,11 @@ python3 deploy.py --phase acxd --region <REGION> \
 ## 真实环境验证步骤
 
 1. `--phase acxd` 后确认 build 为 `BUILT`、deployment 为 `deployed`；若返回 400 且指向 `languageSettings`，按 A14 调整后重跑。
-2. 在 ACXD 控制台打开 `AgenticCareIntake` 画布检查连线；用应用的 Test 标签页测试，确认流经过 Escalate 节点后上下文变量 ServiceType 已写入，范围外的对话写入 `サービス範囲外`（A3–A6 不成立时 build 会失败或值为空）。
+2. 在 ACXD 控制台打开 `AgenticCareIntake` 画布检查连线；用应用的 Test 标签页测试，确认流经过 Escalate 节点后上下文变量 ServiceType / ProductCategory / DeviceName 已写入，范围外的对话写入 `サービス範囲外`（A3–A6 不成立时 build 会失败或值为空）。
 3. 确认日志中 `Agentic CX action source: generated`，以及 applicationId / deploymentAlias 的来源正确。
 4. 在 Connect 控制台打开入站流，确认 Agentic CX 块显示所选工作区 / 应用 / 环境，并核对日志里的分支映射。
 5. 关联电话号码后拨测，分别测试お問合せ、修理受付、修理キャンセル / 訪問日変更、PL 事故关键词（应立即转人工）和范围外（例如问其他品牌，应播报提示后挂断）；确认 ACXD 提示语用所选语言播报，不对时按 A17 调整后重跑 `--phase acxd`。
-6. 座席接起后 agent workspace 弹出 Detail 视图，客户三项与ご用件显示正确：已有客户资料的号码显示资料中的姓名和邮箱，未知号码显示“見つかりません”和来电号码，有资料但没有姓名的号码姓名显示“未提供”（A22）；在联系人详情中确认 CustomerName / CustomerPhone / CustomerEmail 与 ServiceType 属性存在。属性存在但弹屏为空 → A10 不成立；属性本身为空 → 按 A20 设置 `sendContext` 后重跑 `--phase acxd`。
+6. 座席接起后 agent workspace 弹出 Detail 视图，客户三项与ご用件显示正确：已有客户资料的号码显示资料中的姓名和邮箱，未知号码显示“見つかりません”和来电号码，有资料但没有姓名的号码姓名显示“未提供”（A22）；在联系人详情中确认 CustomerName / CustomerPhone / CustomerEmail 与 ServiceType / ProductCategory / DeviceName 属性存在。属性存在但弹屏为空 → A10 不成立；属性本身为空 → 按 A20 设置 `sendContext` 后重跑 `--phase acxd`。
 7. 弹屏注入检查（上线前必做，A19）：用聊天渠道在对话中输入 `<b>x</b><a href="https://example.com">y</a>`，并用一个姓名为 `<b>x</b>`、邮箱含 `<i>` 的测试客户资料来电（客户资料可能由其他流或外部集成写入），座席端两处都应原样显示；若被渲染成粗体或链接，把 `config.SCREENPOP_SECTIONS_SHOW_VALUES` 设为 `False` 后重跑 `--phase connect`。
 8. 在 CloudWatch 流日志中确认 Error 分支没有被触发。
 
@@ -409,13 +411,13 @@ cd <PROJECT_DIR> && export ACXD_API_KEY="$(cat <ACXD_API_KEY_FILE>)" && \
 python3 deploy.py --instance-arn arn:aws:connect:<REGION>:<ACCOUNT_ID>:instance/<INSTANCE_ID>
 ```
 
-它按“顺序保证”执行上面 `plannedWrites` 中的全部写操作：新建应用 `AgenticCareSelfService`，不影响现有应用。重跑时按名称更新，不会产生重复资源。回滚需要手工操作：在控制台删除 `AgenticCareSelfService`、`AgenticCareIntake`、上下文变量 ServiceType 和两个 Connect 流。
+它按“顺序保证”执行上面 `plannedWrites` 中的全部写操作：新建应用 `AgenticCareSelfService`，不影响现有应用。重跑时按名称更新，不会产生重复资源。回滚需要手工操作：在控制台删除 `AgenticCareSelfService`、`AgenticCareIntake`、上下文变量 ServiceType / ProductCategory / DeviceName 和两个 Connect 流。
 
 下表是可选的分步写法，与上面的命令等价或作为替代：
 
 | 步骤 | 命令 | 影响 |
 |---|---|---|
-| W1 ACXD 阶段（推荐：新应用） | `python3 deploy.py --phase acxd --region <REGION> --acxd-workspace-id <WORKSPACE_ID> --acxd-environment production` | 新建工作区变量 ServiceType、flow、应用 `AgenticCareSelfService`、build 与 production 部署；不影响现有应用。build 必须为 `BUILT`；语言失败时先在工作区添加 ja-JP |
+| W1 ACXD 阶段（推荐：新应用） | `python3 deploy.py --phase acxd --region <REGION> --acxd-workspace-id <WORKSPACE_ID> --acxd-environment production` | 新建工作区变量 ServiceType / ProductCategory / DeviceName、flow、应用 `AgenticCareSelfService`、build 与 production 部署；不影响现有应用。build 必须为 `BUILT`；语言失败时先在工作区添加 ja-JP |
 | W1' ACXD 阶段（复用已有的 ja-JP 应用，替代 W1） | `python3 deploy.py --phase acxd --region <REGION> --acxd-workspace-id <WORKSPACE_ID> --acxd-application-id <APPLICATION_ID> --reuse-acxd-application` | 修改用户应用：追加 flow，把 Welcome 默认流改为 `AgenticCareIntake`，替换 production 部署；回滚方法见“复用现有 ACXD 应用” |
 | W3 Connect 阶段 | `python3 deploy.py --phase connect --region <REGION> --instance-id <INSTANCE_ID> --queue-name BasicQueue --acxd-workspace-id <WORKSPACE_ID>` | 新建并发布两个 CONTACT_FLOW，不改动现有流；Connect 是否接受流 JSON 在这一步才能确认 |
 | W4 端到端拨测 | `aws connect associate-phone-number-contact-flow --region <REGION> --instance-id <INSTANCE_ID> --phone-number-id <电话号码ID> --contact-flow-id <W3 输出的入站流 ID>` | 改变该号码的路由（建议用空闲号码或先用聊天测试）；人工确认语言（A11/A17）、属性写入（A9/A20）、弹屏ご用件（A10）与转义（A19） |
@@ -435,7 +437,7 @@ python3 tools/check_flows.py output/dry-run
 
 - 只做过只读探测与 `--preflight`，尚未执行任何写步骤：ACXD 是否接受新的 Generative Journey / Generative Text flow 与 build（结构取自参考流 Maintplink，由 W1 的 build 结果最终确认）、ja-JP 下 Haiku 的对话与提取效果（A6/A11）、默认 TTS 声音（A17）、弹屏渲染（A10）与转义（A19）仍未验证。
 - 对话由 Generative Journey（Haiku）完成：助手识别ご用件与製品カテゴリ，复述确认后从对应的退出条件退出。Escalate 节点不再播报转接提示，结束语由 Generative Journey 自己说（SMS / 折り返し / 担当におつなぎ）。
-- ServiceType 由 Generative Text 从对话记录中提取，是 9 个值之一；客户一次也没提用件时为 `修理受付-オペレーター`。outOfScope 不经过提取，直接写 `サービス範囲外`。
+- ServiceType 由 Generative Text 从对话记录中提取，是 9 个值之一；客户一次也没提用件时为 `修理受付-オペレーター`。outOfScope 不经过提取，直接写 `サービス範囲外`（ProductCategory / DeviceName 不写入）。ProductCategory 是 7 个值之一（客户没提到时为 `不明`），DeviceName 是客户原话中的製品名（没提到时为 `未提供`）。
 - 製品カテゴリ只在对话中使用，没有提取到联系人属性，也不在弹屏中显示。
 - 输入 guardrail 只在本地按文档限制校验过（`flowlib.validate_guardrail`），尚未用 `TestGuardrail` 或拨测验证日语关键词的匹配方式与 `llmJudge` 的阈值（A23）。
 - Generative Journey 提示词要求调用的 `checkWaitTime` 工具尚未配置（节点的 `tools` 为空），callbackAvailable 拿不到。

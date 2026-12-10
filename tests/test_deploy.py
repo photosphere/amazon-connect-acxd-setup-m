@@ -330,7 +330,8 @@ class DryRunTests(unittest.TestCase):
             self.assertEqual(app["settings"]["languageSettings"], expected_ls)
             self.assertEqual(load(tmp, "dry-run", "acxd_build.json")["languageSettings"], expected_ls)
             self.assertEqual(load(tmp, "dry-run", "acxd_deployment.json")["buildIdentifier"], "DRYRUN-BUILD-ID")
-            self.assertEqual(len(load(tmp, "dry-run", "acxd_context_variables.json")), 1)  # ServiceType
+            # ServiceType, ProductCategory, DeviceName
+            self.assertEqual(len(load(tmp, "dry-run", "acxd_context_variables.json")), len(config.FIELDS))
             inbound = load(tmp, "dry-run", "inbound_acxd_flow.json")
             hook = [a for a in inbound["Actions"] if a["Type"] == "UpdateContactEventHooks"][0]
             self.assertTrue(hook["Parameters"]["EventHooks"]["DefaultAgentUI"].endswith("DRYRUN-SCREENPOP"))
@@ -542,7 +543,7 @@ class AcxdPhaseTests(unittest.TestCase):
             self.assertEqual(st["completedSteps"], list(deploy.STEP_NAMES[:7]))
             self.assertGreaterEqual(fake.count("GET", "/sdk/applications/APP1/builds/B1"), 2)
             self.assertEqual(fake.count("GET", "/sdk/applications/APP1/deployments/D1"), 1)
-            self.assertEqual(fake.count("POST", "/sdk/context-variables"), 1)
+            self.assertEqual(fake.count("POST", "/sdk/context-variables"), len(config.FIELDS))
             self.assertEqual(fake.count("GET", "/sdk/workspaces"), 0)  # explicit --acxd-workspace-id
             self.assertEqual(set(fake.ws_headers), {WS})
             self.assertNotIn("SECRETVALUE", out + err)
@@ -648,9 +649,10 @@ class AcxdPhaseTests(unittest.TestCase):
             st = load(tmp, "deploy_state.json")
         writes = [(m, p) for m, p, _ in fake.bodies if m in ("POST", "PATCH")]
         # Both flows first (the guardrail routes to the out-of-scope flow), then the guardrail, then the app.
-        self.assertEqual(writes[:5], [("POST", "/sdk/context-variables"), ("POST", "/sdk/flows"),
-                                      ("POST", "/sdk/flows"), ("POST", "/sdk/guardrails"),
-                                      ("POST", "/sdk/applications")])
+        n = len(config.FIELDS)
+        self.assertEqual(writes[:n + 4], [("POST", "/sdk/context-variables")] * n + [
+            ("POST", "/sdk/flows"), ("POST", "/sdk/flows"), ("POST", "/sdk/guardrails"),
+            ("POST", "/sdk/applications")])
         guardrail = [b for m, p, b in fake.bodies if m == "POST" and p == "/sdk/guardrails"][0]
         self.assertEqual((guardrail["name"], guardrail["trigger"]), ("AgenticCareInputGuardrail", "input"))
         self.assertEqual([(r["name"], r["detection"]["method"]) for r in guardrail["rules"]],
@@ -735,12 +737,31 @@ class AcxdPhaseTests(unittest.TestCase):
                 self.assertIs(load(tmp, "deploy_state.json")["acxd"]["flowNodeIdsRemapped"], expected, mode)
 
     def test_build_failed(self):
+        # Haiku 5.5 build and the Haiku 4.5 fallback build both fail.
         fake = FakeAcxd()
         fake.build_statuses = ["FAILED"]
+        fake.build_plan = {"B2": ["FAILED"]}
         with tempfile.TemporaryDirectory() as tmp:
-            code, _, _ = self.run_acxd(fake, tmp)
+            code, _, err = self.run_acxd(fake, tmp)
             self.assertEqual(code, 1)
             self.assertEqual(load(tmp, "acxd_build_result.json")["status"], "FAILED")
+        self.assertIn("兜底模型 anthropic.claude-haiku-4-5 也失败了", err)
+        self.assertEqual(fake.count("POST", "/sdk/applications/APP1/builds"), 2)
+        self.assertEqual(fake.count("POST", "/sdk/applications/APP1/deployments"), 0)
+
+    def test_success_uses_haiku_5_5(self):
+        fake = FakeAcxd()
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, err = self.run_acxd(fake, tmp)
+            st = load(tmp, "deploy_state.json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(st["acxd"]["modelType"], "anthropic.claude-haiku-5-5")
+        flow = [b for m, p, b in fake.bodies if m == "POST" and p == "/sdk/flows"][0]
+        self.assertEqual({n["metadata"]["generativeJourney"]["modelType"] for n in flow["nodes"].values()
+                          if n["type"] == "generative_journey"}, {"anthropic.claude-haiku-5-5"})
+        guardrail = [b for m, p, b in fake.bodies if m == "POST" and p == "/sdk/guardrails"][0]
+        self.assertEqual(guardrail["modelType"], "anthropic.claude-haiku-5-5")
+        self.assertEqual(fake.count("POST", "/sdk/applications/APP1/builds"), 1)
 
 
 REUSE_APP = "00000000-0000-4000-8000-000000000004"
@@ -1251,7 +1272,7 @@ class PreflightTests(unittest.TestCase):
                                       ("GET", "/sdk/guardrails"), ("GET", "/sdk/applications")])
         self.assertEqual((report["schemaVersion"], report["preflight"], report["region"]), (1, True, "us-east-1"))
         self.assertEqual([(w["service"], w["operation"]) for w in report["plannedWrites"]], [
-            ("acxd", "CreateContextVariable"),
+            ("acxd", "CreateContextVariable")] * len(config.FIELDS) + [
             ("acxd", "CreateFlow"), ("acxd", "CreateFlow"), ("acxd", "CreateGuardrail"),
             ("acxd", "CreateApplication"), ("acxd", "CreateApplicationBuild"),
             ("acxd", "CreateApplicationDeployment"), ("connect", "CreateContactFlow"),
@@ -1298,10 +1319,11 @@ class PreflightTests(unittest.TestCase):
             sent = load(tmp, "preflight", "acxd_application.json")
             before = load(tmp, "preflight", "acxd_application_before.json")
         self.assertEqual(fake.app_patches, [])
-        self.assertEqual([w["operation"] for w in report["plannedWrites"]], [
+        # ServiceType already exists (fake.cvars); ProductCategory and DeviceName are created.
+        self.assertEqual([w["operation"] for w in report["plannedWrites"]], ["CreateContextVariable"] * 2 + [
             "CreateFlow", "CreateFlow", "CreateGuardrail", "UpdateApplication",
             "CreateApplicationBuild", "UpdateApplicationDeployment", "UpdateContactFlowContent", "CreateContactFlow"])
-        self.assertIn("TESTALIAS02", report["plannedWrites"][5]["target"])
+        self.assertIn("TESTALIAS02", report["plannedWrites"][7]["target"])
         r = report["resolved"]
         self.assertEqual((r["applicationId"], r["applicationName"], r["deploymentAlias"], r["screenpopFlowId"]),
                          (REUSE_APP, "workshop1014", "TESTALIAS02", "sp"))
@@ -1836,6 +1858,7 @@ class TwoInputRunTests(unittest.TestCase):
     def test_no_connect_write_when_build_fails(self):  # (e)
         fake = FakeAcxd()
         fake.build_statuses = ["FAILED"]
+        fake.build_plan = {"B2": ["FAILED"]}  # the fallback-model build fails too
         with tempfile.TemporaryDirectory() as tmp:
             code, _, _, captured = run_two_input(fake, tmp, lambda s: (stub_describe_instance(s),
                                                                        stub_list_queues(s, DEFAULT_QUEUES),
@@ -1845,7 +1868,7 @@ class TwoInputRunTests(unittest.TestCase):
         self.assertEqual([n for n, _ in captured], ["DescribeInstance", "ListQueues", "ListContactFlows"])
         self.assertIsNone(st["connect"]["screenpopFlowId"])
         self.assertIsNone(st["connect"]["inboundFlowId"])
-        self.assertEqual(fake.count("POST", "/sdk/applications/APP1/builds"), 1)
+        self.assertEqual(fake.count("POST", "/sdk/applications/APP1/builds"), 2)  # Haiku 5.5, then the 4.5 fallback
 
     def test_bad_queue_stops_before_acxd_writes(self):  # (f)
         fake = FakeAcxd()
@@ -1903,8 +1926,8 @@ class TwoInputRunTests(unittest.TestCase):
                                                                              "default:BasicQueue"))
         self.assertEqual((r["instanceArn"], r["instanceAccessUrl"], r["language"]),
                          (TARN, "https://inst1.my.connect.aws", "ja-JP"))
-        self.assertEqual([w["operation"] for w in report["plannedWrites"]], [
-            "CreateContextVariable", "CreateFlow", "CreateFlow", "CreateGuardrail",
+        self.assertEqual([w["operation"] for w in report["plannedWrites"]], ["CreateContextVariable"] * len(config.FIELDS) + [
+            "CreateFlow", "CreateFlow", "CreateGuardrail",
             "CreateApplication", "CreateApplicationBuild", "CreateApplicationDeployment",
             "CreateContactFlow", "CreateContactFlow"])
         self.assertFalse(any("A11" in w for w in report["warnings"]))  # no fallback language to announce
@@ -1941,15 +1964,42 @@ class LanguageRejectionTests(unittest.TestCase):
         self.assertEqual(fake.count("POST", "/sdk/applications/APP1/builds"), 1)
         self.assertEqual(fake.count("POST", "/sdk/applications/APP1/deployments"), 0)
 
-    def test_non_language_failure_no_retry(self):  # (d)
+    def test_non_language_build_failure_falls_back_to_haiku_4_5(self):  # (d)
+        # Not a language failure: the flows and the guardrail are rewritten with Haiku 4.5 and built again.
         fake = FakeAcxd()
         fake.build_statuses = ["FAILED"]
         with tempfile.TemporaryDirectory() as tmp:
             code, _, err = self.run_acxd(fake, tmp)
-        self.assertEqual(code, 1)
+            st = load(tmp, "deploy_state.json")
+        self.assertEqual(code, 0, err)
         self.assertNotIn("请确认 ACXD 工作区已添加语言", err)
+        self.assertIn("改用兜底模型 anthropic.claude-haiku-4-5", err)
+        self.assertEqual(fake.count("POST", "/sdk/applications/APP1/builds"), 2)
+        self.assertEqual(fake.count("POST", "/sdk/applications/APP1/deployments"), 1)
+        self.assertEqual(st["acxd"]["buildId"], "B2")
+        self.assertEqual(st["acxd"]["modelType"], "anthropic.claude-haiku-4-5")
+        patch = [b for m, p, b in fake.bodies if m == "PATCH" and p == "/sdk/flows/AgenticCareIntake"]
+        self.assertEqual(len(patch), 1)
+        models = {n["metadata"][k]["modelType"] for n in patch[0]["nodes"].values()
+                  for k in ("generativeJourney", "generativeText") if k in n["metadata"]}
+        self.assertEqual(models, {"anthropic.claude-haiku-4-5"})
+        self.assertEqual([g["modelType"] for g in fake.guardrail_patches], ["anthropic.claude-haiku-4-5"])
+
+    def test_create_flow_400_model_rejected_falls_back(self):
+        fake = FakeAcxd()
+        fake.flow_post_error_once = http_error(400, "ValidationException",
+                                               "modelType anthropic.claude-haiku-5-5 is not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, err = self.run_acxd(fake, tmp)
+            st = load(tmp, "deploy_state.json")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("ACXD 以语言原因拒绝了请求", err)
+        posts = [b for m, p, b in fake.bodies if m == "POST" and p == "/sdk/flows" and b["flowId"] == "AgenticCareIntake"]
+        self.assertEqual([{n["metadata"]["generativeJourney"]["modelType"] for n in b["nodes"].values()
+                           if n["type"] == "generative_journey"} for b in posts],
+                         [{"anthropic.claude-haiku-5-5"}, {"anthropic.claude-haiku-4-5"}])
+        self.assertEqual(st["acxd"]["modelType"], "anthropic.claude-haiku-4-5")
         self.assertEqual(fake.count("POST", "/sdk/applications/APP1/builds"), 1)
-        self.assertEqual(fake.count("PATCH", "/sdk/flows/AgenticCareIntake"), 0)
 
     def test_create_flow_400_language_rejected(self):  # (e)
         fake = FakeAcxd()
@@ -2360,7 +2410,8 @@ class ConfirmTests(unittest.TestCase):
         self.assertIn("  语言:           ja-JP\n", text)
         self.assertNotIn("自动改用", text)
         self.assertIn(deploy.mask_key(KEY), text)
-        self.assertIn("  ACXD 模型:      anthropic.claude-haiku-4-5（Generative Journey / Generative Text）", text)
+        self.assertIn("  ACXD 模型:      anthropic.claude-haiku-5-5（Generative Journey / Generative Text / guardrail；"
+                      "被拒绝时兜底 anthropic.claude-haiku-4-5）", text)
         text2 = deploy.format_run_parameters(conn, None)
         self.assertNotIn("ACXD 应用", text2)
         self.assertNotIn("ACXD 模型", text2)

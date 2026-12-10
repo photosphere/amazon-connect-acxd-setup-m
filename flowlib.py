@@ -372,17 +372,17 @@ def _gj_condition_indexes(node: dict) -> set:
     return found
 
 
-def _check_generative(key: str, node: dict, problems: list) -> None:
-    """No forbidden node type, every model is config.GENERATIVE_MODEL_TYPE, every GJ exit is routed."""
+def _check_generative(key: str, node: dict, problems: list, model_type: str) -> None:
+    """No forbidden node type, every model is model_type, every GJ exit is routed."""
     ntype = node.get("type")
     if ntype in config.FORBIDDEN_NODE_TYPES:
         problems.append(f"node {key} has forbidden type {ntype!r}")
     md = node.get("metadata") if isinstance(node.get("metadata"), dict) else {}
     for mkey in _GENERATIVE_METADATA_KEYS:
         sub = md.get(mkey)
-        if isinstance(sub, dict) and sub.get("modelType") != config.GENERATIVE_MODEL_TYPE:
+        if isinstance(sub, dict) and sub.get("modelType") != model_type:
             problems.append(f"node {key} metadata.{mkey}.modelType {sub.get('modelType')!r} != "
-                            f"{config.GENERATIVE_MODEL_TYPE!r}")
+                            f"{model_type!r}")
     if ntype == "generative_journey":
         gj = md.get("generativeJourney")
         if not isinstance(gj, dict):
@@ -394,7 +394,16 @@ def _check_generative(key: str, node: dict, problems: list) -> None:
                             "System.gjConditionIndex child edge")
 
 
-def validate_acxd_flow(body_or_nodes: dict) -> None:
+def _model(model_type: str | None) -> str:
+    """model_type (None = config.GENERATIVE_MODEL_TYPE); only the primary and the fallback are allowed."""
+    model = model_type or config.GENERATIVE_MODEL_TYPE
+    if model not in config.GENERATIVE_MODEL_TYPES:
+        raise FlowValidationError(f"modelType {model!r} is not one of {list(config.GENERATIVE_MODEL_TYPES)}")
+    return model
+
+
+def validate_acxd_flow(body_or_nodes: dict, model_type: str | None = None) -> None:
+    model = _model(model_type)
     nodes = body_or_nodes.get("nodes") if "nodes" in body_or_nodes else body_or_nodes
     problems = []
     if not isinstance(nodes, dict) or not nodes:
@@ -412,7 +421,7 @@ def validate_acxd_flow(body_or_nodes: dict) -> None:
             problems.append(f"node {key} has unknown type {node.get('type')!r}")
         if node.get("type") == "start":
             starts += 1
-        _check_generative(key, node, problems)
+        _check_generative(key, node, problems, model)
         for i, child in enumerate(node.get("childNodes") or []):
             target = child.get("nodeId") if isinstance(child, dict) else None
             if (target is None and node.get("type") in _CONTINUATION_PARENT_TYPES
@@ -443,26 +452,29 @@ def assert_no_secret(text: str, secret: str | None) -> None:
 # Renderers
 # ---------------------------------------------------------------------------
 
-def render_acxd_flow(lang: str, messages: dict, prefix: str) -> dict:
+def render_acxd_flow(lang: str, messages: dict, prefix: str, model_type: str | None = None) -> dict:
     """Return the substituted `nodes` map of the ACXD flow (§3.3).  `prefix` is the resource name
-    prefix (--name-prefix); the Generative Journey node is named config.acxd_journey_name(prefix)."""
+    prefix (--name-prefix); the Generative Journey node is named config.acxd_journey_name(prefix).
+    `model_type` (default config.GENERATIVE_MODEL_TYPE) is used by every generative node."""
+    model = _model(model_type)
     msgs = messages[lang]["acxd"]
     ctx = {ph: render_message(msgs[key]) for key, ph in ACXD_MESSAGE_KEYS.items()}
     ctx["JOURNEY_NAME"] = config.acxd_journey_name(prefix)
     # A5 / A6: one Generative Journey takes every caller turn (no user_input node).
     ctx["GENERATIVE_JOURNEY"] = {
         **copy.deepcopy(config.GENERATIVE_JOURNEY_SETTINGS),
-        "modelType": config.GENERATIVE_MODEL_TYPE,
+        "modelType": model,
         "prompt": render_message(msgs["journey_prompt"]),
         "exitConditions": [{"name": name, "prompt": render_message(msgs[GJ_EXIT_PROMPT_KEYS[name]])}
                            for name in config.GJ_EXIT_CONDITION_NAMES],
         "tools": [],
     }
-    # A3 / A6: one generative_text per field (ServiceType); its output is the local variable <field>.
+    # A3 / A6: one generative_text per field (ServiceType, ProductCategory, DeviceName); its output is
+    # the local variable <field>.
     for ph, field in config.GT_PLACEHOLDERS.items():
         ctx[ph] = {
             "name": field,
-            "modelType": config.GENERATIVE_MODEL_TYPE,
+            "modelType": model,
             "prompt": render_message(msgs["extract"][field]),
             **copy.deepcopy(config.GENERATIVE_TEXT_SETTINGS),
         }
@@ -480,7 +492,7 @@ def render_acxd_flow(lang: str, messages: dict, prefix: str) -> dict:
         for node in nodes.values():
             if node.get("type") == "basic" and node.get("messages"):
                 node.setdefault("metadata", {})["voiceSettings"] = copy.deepcopy(voice)
-    validate_acxd_flow(nodes)
+    validate_acxd_flow(nodes, model)
     return nodes
 
 
@@ -502,7 +514,7 @@ def render_out_of_scope_flow(lang: str, messages: dict) -> dict:
     return nodes
 
 
-def validate_guardrail(body: dict) -> None:
+def validate_guardrail(body: dict, model_type: str | None = None) -> None:
     """Documented limits of CreateGuardrail (acxd-guardrails) plus: input trigger, every rule routes."""
     lim, problems = config.GUARDRAIL_LIMITS, []
     if body.get("trigger") != config.GUARDRAIL_TRIGGER:
@@ -537,8 +549,9 @@ def validate_guardrail(body: dict) -> None:
             problems.append(f"rule {name}: unsupported detection method {method!r}")
         if enf.get("action") != "route" or not (enf.get("behavior") or {}).get("flowId"):
             problems.append(f"rule {name}: enforcement must be route with a flowId")
-    if body.get("modelType") != config.GENERATIVE_MODEL_TYPE:
-        problems.append(f"guardrail modelType {body.get('modelType')!r} != {config.GENERATIVE_MODEL_TYPE!r}")
+    model = _model(model_type)
+    if body.get("modelType") != model:
+        problems.append(f"guardrail modelType {body.get('modelType')!r} != {model!r}")
     if problems:
         raise FlowValidationError(problems)
 

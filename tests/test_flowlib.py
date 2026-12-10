@@ -260,6 +260,8 @@ class RenderFlowTests(unittest.TestCase):
         self.assertEqual(act["Type"], "UpdateContactAttributes")
         self.assertEqual(act["Parameters"]["Attributes"], {
             "ServiceType": "$.AgenticCX.ContextVariables.ServiceType",
+            "ProductCategory": "$.AgenticCX.ContextVariables.ProductCategory",
+            "DeviceName": "$.AgenticCX.ContextVariables.DeviceName",
         })
         hook = [a for a in flow["Actions"] if a["Type"] == "UpdateContactEventHooks"][0]
         self.assertEqual(hook["Parameters"]["EventHooks"]["DefaultAgentUI"], "arn:sp")
@@ -274,7 +276,7 @@ class RenderFlowTests(unittest.TestCase):
     def test_screenpop_show_values(self):  # AC14
         vd = self._view(self._screenpop())
         ts = vd["Sections"][0]["TemplateString"]
-        self.assertEqual(ts.count("$.Attributes."), 4)
+        self.assertEqual(ts.count("$.Attributes."), 6)
         refs = re.findall(r"\$\.Attributes\.([A-Za-z_]+)", ts)
         self.assertEqual(refs, list(config.SCREENPOP_FIELDS))
         self.assertEqual(refs[:3], list(config.CUSTOMER_FIELDS))
@@ -291,13 +293,14 @@ class RenderFlowTests(unittest.TestCase):
                          [f"$.Attributes.{f}" for f in config.SCREENPOP_FIELDS])
 
     def test_screenpop_attribute_bar_customer_first(self):
-        expected_fields = ["CustomerName", "CustomerPhone", "CustomerEmail", "ServiceType"]
+        expected_fields = ["CustomerName", "CustomerPhone", "CustomerEmail", "ServiceType", "ProductCategory",
+                           "DeviceName"]
         expected_labels = {
-            "ja-JP": ["お客様氏名", "着信番号", "メールアドレス", "ご用件"],
+            "ja-JP": ["お客様氏名", "着信番号", "メールアドレス", "ご用件", "製品カテゴリ", "製品名"],
         }
         for lang in config.SUPPORTED_LANGUAGES:
             bar = self._view(flowlib.render_screenpop_flow(lang, MESSAGES, "us-east-1", "X"))["AttributeBar"]
-            self.assertEqual(len(bar), 4, lang)
+            self.assertEqual(len(bar), 6, lang)
             self.assertEqual([b["Value"] for b in bar], [f"$.Attributes.{f}" for f in expected_fields], lang)
             self.assertEqual([b["Label"] for b in bar], expected_labels[lang], lang)
             labels = MESSAGES[lang]["screenpop"]["labels"]
@@ -354,7 +357,8 @@ class RenderFlowTests(unittest.TestCase):
                                      "escalate"}, lang)
 
     def test_generative_journey_node(self):
-        self.assertEqual(config.GENERATIVE_MODEL_TYPE, "anthropic.claude-haiku-4-5")
+        self.assertEqual(config.GENERATIVE_MODEL_TYPE, "anthropic.claude-haiku-5-5")
+        self.assertEqual(config.GENERATIVE_MODEL_FALLBACK, "anthropic.claude-haiku-4-5")
         for lang in config.SUPPORTED_LANGUAGES:
             nodes = flowlib.render_acxd_flow(lang, MESSAGES, PREFIX)
             gjs = [k for k, n in nodes.items() if n["type"] == "generative_journey"]
@@ -407,10 +411,12 @@ class RenderFlowTests(unittest.TestCase):
         for lang in config.SUPPORTED_LANGUAGES:
             nodes = flowlib.render_acxd_flow(lang, MESSAGES, PREFIX)
             gts = [k for k, n in nodes.items() if n["type"] == "generative_text"]
-            self.assertEqual(gts, [N("06")], lang)
-            self.assertEqual([nodes[k]["metadata"]["generativeText"]["name"] for k in gts], ["ServiceType"])
-            self.assertEqual(nodes[N("06")]["metadata"]["name"], "ExtractServiceType")
-            for k, nxt, f in zip(gts, [N("09")], config.FIELDS):
+            # ExtractServiceType -> ExtractProductCategory -> ExtractDeviceName -> escalate.
+            self.assertEqual(gts, [N("06"), N("0b"), N("0c")], lang)
+            self.assertEqual([nodes[k]["metadata"]["generativeText"]["name"] for k in gts], list(config.FIELDS))
+            self.assertEqual([nodes[k]["metadata"]["name"] for k in gts],
+                             ["ExtractServiceType", "ExtractProductCategory", "ExtractDeviceName"])
+            for k, nxt, f in zip(gts, [N("0b"), N("0c"), N("09")], config.FIELDS):
                 node = nodes[k]
                 gt = node["metadata"]["generativeText"]
                 self.assertEqual(gt["modelType"], config.GENERATIVE_MODEL_TYPE)
@@ -508,8 +514,16 @@ class RenderFlowTests(unittest.TestCase):
                     yield from walk(v)
         for lang in config.SUPPORTED_LANGUAGES:
             models = list(walk(flowlib.render_acxd_flow(lang, MESSAGES, PREFIX)))
-            self.assertEqual(len(models), 2, lang)  # 1 Generative Journey + 1 Generative Text
+            self.assertEqual(len(models), 1 + len(config.FIELDS), lang)  # 1 Generative Journey + 1 Generative Text per field
             self.assertEqual(set(models), {config.GENERATIVE_MODEL_TYPE}, lang)
+            # Fallback: every generative node switches together.
+            fb = list(walk(flowlib.render_acxd_flow(lang, MESSAGES, PREFIX, config.GENERATIVE_MODEL_FALLBACK)))
+            self.assertEqual(fb, [config.GENERATIVE_MODEL_FALLBACK] * len(models), lang)
+        with self.assertRaises(FlowValidationError):
+            flowlib.render_acxd_flow("ja-JP", MESSAGES, PREFIX, "anthropic.claude-sonnet-5")
+        nodes = flowlib.render_acxd_flow("ja-JP", MESSAGES, PREFIX)
+        with self.assertRaises(FlowValidationError):  # flow built for 5.5, validated for 4.5
+            flowlib.validate_acxd_flow(nodes, config.GENERATIVE_MODEL_FALLBACK)
 
     def test_loop_retry(self):
         nodes = flowlib.render_acxd_flow("ja-JP", MESSAGES, PREFIX)
@@ -741,7 +755,7 @@ class CustomerProfileTests(unittest.TestCase):
                 flowlib.customer_blank_name(fmt)
 
     def test_customer_fields_not_in_acxd_fields(self):
-        self.assertEqual(config.FIELDS, ("ServiceType",))
+        self.assertEqual(config.FIELDS, ("ServiceType", "ProductCategory", "DeviceName"))
         self.assertFalse(set(config.CUSTOMER_FIELDS) & set(config.FIELDS))
         self.assertEqual(config.SCREENPOP_FIELDS, config.CUSTOMER_FIELDS + config.FIELDS)
         self.assertEqual(flowlib.field_attributes(),

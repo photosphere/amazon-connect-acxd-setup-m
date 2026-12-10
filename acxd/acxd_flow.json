@@ -107,6 +107,56 @@
       "metadata": {"name": "ExtractServiceType", "stateModifications": [], "generativeText": "{{GT_SERVICE_TYPE}}"},
       "childNodes": [
         {
+          "nodeId": "a0d0f1a0-0000-4000-8000-00000000000b",
+          "name": "",
+          "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "success"}}]
+        },
+        {
+          "nodeId": "a0d0f1a0-0000-4000-8000-00000000000b",
+          "name": "",
+          "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "timeout"}}]
+        },
+        {
+          "nodeId": "a0d0f1a0-0000-4000-8000-00000000000b",
+          "name": "",
+          "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "failure"}}]
+        }
+      ],
+      "canvasMetadata": {"x": 400, "y": 800}
+    },
+    "a0d0f1a0-0000-4000-8000-00000000000b": {
+      "nodeId": "a0d0f1a0-0000-4000-8000-00000000000b",
+      "type": "generative_text",
+      "messages": [],
+      "modalities": {},
+      "metadata": {"name": "ExtractProductCategory", "stateModifications": [], "generativeText": "{{GT_PRODUCT_CATEGORY}}"},
+      "childNodes": [
+        {
+          "nodeId": "a0d0f1a0-0000-4000-8000-00000000000c",
+          "name": "",
+          "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "success"}}]
+        },
+        {
+          "nodeId": "a0d0f1a0-0000-4000-8000-00000000000c",
+          "name": "",
+          "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "timeout"}}]
+        },
+        {
+          "nodeId": "a0d0f1a0-0000-4000-8000-00000000000c",
+          "name": "",
+          "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "failure"}}]
+        }
+      ],
+      "canvasMetadata": {"x": 400, "y": 1050}
+    },
+    "a0d0f1a0-0000-4000-8000-00000000000c": {
+      "nodeId": "a0d0f1a0-0000-4000-8000-00000000000c",
+      "type": "generative_text",
+      "messages": [],
+      "modalities": {},
+      "metadata": {"name": "ExtractDeviceName", "stateModifications": [], "generativeText": "{{GT_DEVICE_NAME}}"},
+      "childNodes": [
+        {
           "nodeId": "a0d0f1a0-0000-4000-8000-000000000009",
           "name": "",
           "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "success"}}]
@@ -122,7 +172,7 @@
           "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "failure"}}]
         }
       ],
-      "canvasMetadata": {"x": 400, "y": 800}
+      "canvasMetadata": {"x": 400, "y": 1300}
     },
     "a0d0f1a0-0000-4000-8000-000000000009": {
       "nodeId": "a0d0f1a0-0000-4000-8000-000000000009",
@@ -131,7 +181,7 @@
       "modalities": {},
       "metadata": "{{ESCALATE_NODE_METADATA}}",
       "childNodes": [{"name": "", "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "continuation"}}]}],
-      "canvasMetadata": {"x": 400, "y": 1050}
+      "canvasMetadata": {"x": 400, "y": 1550}
     },
     "a0d0f1a0-0000-4000-8000-00000000000a": {
       "nodeId": "a0d0f1a0-0000-4000-8000-00000000000a",

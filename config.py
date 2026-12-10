@@ -18,9 +18,14 @@ from collections import OrderedDict
 # The values collected by ACXD and shown in the agent workspace.  Used for
 # ACXD context variable names, generative_text output names, state modifications,
 # $.AgenticCX.ContextVariables.<f>, contact attribute keys and $.Attributes.<f>.
-# ServiceType = the caller's request (ご用件), extracted by one Generative Text node.
+# ServiceType = the caller's request (ご用件), ProductCategory = 製品カテゴリ (one of 7 values),
+# DeviceName = 製品名 in the caller's own words; each is extracted by its own Generative Text node
+# (ported from the console app LifeCRouteSelfService, flow LifeCRouteIntake).  ServiceType must stay
+# first: the out-of-scope escalate nodes and tools/check_flows.py refer to FIELDS[0].
 SERVICE_TYPE_FIELD = "ServiceType"
-FIELDS = (SERVICE_TYPE_FIELD,)
+PRODUCT_CATEGORY_FIELD = "ProductCategory"
+DEVICE_NAME_FIELD = "DeviceName"
+FIELDS = (SERVICE_TYPE_FIELD, PRODUCT_CATEGORY_FIELD, DEVICE_NAME_FIELD)
 # ServiceType of the outOfScope exit (set as a constant by its own escalate node, never by the
 # Generative Text).  The inbound Connect flow disconnects a contact with this ServiceType.
 OUT_OF_SCOPE_SERVICE_TYPE = "サービス範囲外"
@@ -181,11 +186,18 @@ FLOW_NODE_TYPES = frozenset({
 # .agents/tasks/genjourney-evidence/ref_flow_Maintplink.json)
 # ---------------------------------------------------------------------------
 
-# A6: the ONE model of every generative node (Generative Journey and Generative Text).
-# Live value of $.nodes["4b13bb2c-..."].metadata.generativeJourney.modelType and
-# $.nodes["5ffc4b5f-..."].metadata.generativeText.modelType in flow Maintplink
-# (Claude Haiku 4.5; SDK enum GenerativeModelType).
-GENERATIVE_MODEL_TYPE = "anthropic.claude-haiku-4-5"
+# A6: the ONE model of every generative node (Generative Journey, every Generative Text) and of the
+# guardrail judge: Claude Haiku 5.5.  Live value of metadata.generativeJourney.modelType in the console
+# app LifeCRouteSelfService (flow LifeCRouteIntake, ap-northeast-1 export 2026-12-09).
+GENERATIVE_MODEL_TYPE = "anthropic.claude-haiku-5-5"
+# Fallback (Claude Haiku 4.5, live value of flow Maintplink).  When ACXD rejects GENERATIVE_MODEL_TYPE -
+# a 400 whose message matches MODEL_FAILURE_KEYWORDS, or a FAILED build that is not a language failure -
+# deploy.run_acxd_phase rewrites the flows and the guardrail with this model and builds once more.
+# The region is never changed.
+GENERATIVE_MODEL_FALLBACK = "anthropic.claude-haiku-4-5"
+GENERATIVE_MODEL_TYPES = (GENERATIVE_MODEL_TYPE, GENERATIVE_MODEL_FALLBACK)
+# Lower-case keywords of a 400 error message that point at the model (build objects do not echo flows).
+MODEL_FAILURE_KEYWORDS = ("model", "haiku")
 
 # metadata.generativeJourney settings besides modelType / prompt / exitConditions / tools
 # (Maintplink shape; maxTokens 8192 and temperature 0.3 from flow Main).
@@ -395,7 +407,7 @@ ASSUMPTIONS = OrderedDict([
     ("A3", "已按参考应用确认：generative_text 的输出（generativeText.name）以 {ServiceType:NLX.Local} 读取（config.LOCAL_VAR_TEMPLATE，参考流 Maintplink）"),
     ("A4", "escalate 节点的 stateModifications 把本地变量 ServiceType 写入同名工作区上下文变量；outOfScope 的 escalate 节点写入常量 サービス範囲外（config.state_mod_set_context）"),
     ("A5", "不使用 user_input 节点：Generative Journey 接管客户的每一轮对话，5 个退出条件按 System.gjConditionIndex 0-4 路由（config.GJ_EXIT_CONDITION_NAMES / acxd/acxd_flow.json）"),
-    ("A6", "所有 Generative Journey / Generative Text 节点使用 config.GENERATIVE_MODEL_TYPE = anthropic.claude-haiku-4-5（参考流 Maintplink）；ja-JP 下 Haiku 的对话效果未经实测"),
+    ("A6", "Generative Journey、所有 Generative Text 与 guardrail 判定使用 config.GENERATIVE_MODEL_TYPE = anthropic.claude-haiku-5-5（控制台应用 LifeCRouteSelfService 的实网值）；ACXD 拒绝该模型（400 中提到 model / haiku，或 build FAILED 且不是语言原因）时自动改用 config.GENERATIVE_MODEL_FALLBACK = anthropic.claude-haiku-4-5 重建，不换区域"),
     ("A7", "已按实网数据修正：escalate 节点带一个无 nodeId 的 node_status == continuation 子节点（acxd/acxd_flow.json）"),
     ("A8", "已按实网数据修正：消息中以 {ServiceType:NLX.Context} 形式引用上下文变量（config.CONTEXT_VAR_MESSAGE_PLACEHOLDER）"),
     ("A9", "工作区级上下文变量即 $.AgenticCX.ContextVariables 的来源，flow 级变量留空（config.FLOW_SCOPED_CONTEXT_VARIABLES）"),
@@ -423,6 +435,7 @@ for _f in FIELDS:
     assert re.fullmatch(r"[A-Za-z_]{1,64}", _f), f"invalid field name {_f!r}"
     assert not _f.startswith("nlx_context"), f"reserved field name {_f!r}"
 assert len(set(FIELDS)) == len(FIELDS), "duplicate field names"
+assert FIELDS[0] == SERVICE_TYPE_FIELD, "ServiceType must be the first field"
 for _f in CUSTOMER_FIELDS:
     assert re.fullmatch(r"[A-Za-z_]{1,64}", _f), f"invalid customer field name {_f!r}"
 assert not set(CUSTOMER_FIELDS) & set(FIELDS), "customer fields overlap FIELDS"

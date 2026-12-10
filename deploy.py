@@ -136,6 +136,10 @@ class LanguageRejectedError(DeployError):
     """ACXD rejected a request or build for language reasons (A21)."""
 
 
+class ModelRejectedError(DeployError):
+    """ACXD rejected the generative model (A6): run_acxd_phase retries with config.GENERATIVE_MODEL_FALLBACK."""
+
+
 @dataclass(frozen=True)
 class InstanceRef:
     partition: str
@@ -982,7 +986,7 @@ def build_out_of_scope_flow_body(cfg: Config, nodes: dict) -> dict:
     }
 
 
-def build_guardrail_body(cfg: Config, messages: dict) -> dict:
+def build_guardrail_body(cfg: Config, messages: dict, model_type: str | None = None) -> dict:
     """Input guardrail: religion (llmJudge) and other brands (keyword), both routed to <prefix>OutOfScope."""
     content = messages[cfg.language]["guardrail"]
     route = {"action": "route", "behavior": {"flowId": config.acxd_out_of_scope_flow_id(cfg.name_prefix)}}
@@ -999,12 +1003,12 @@ def build_guardrail_body(cfg: Config, messages: dict) -> dict:
         "trigger": config.GUARDRAIL_TRIGGER,
         "description": config.GUARDRAIL_DESCRIPTION,
         "active": True,
-        "modelType": config.GENERATIVE_MODEL_TYPE,
+        "modelType": model_type or config.GENERATIVE_MODEL_TYPE,
         "rules": rules,
         "fallbackBehavior": copy.deepcopy(config.GUARDRAIL_FALLBACK_BEHAVIOR),
         "metadata": copy.deepcopy(config.GUARDRAIL_METADATA),
     }
-    flowlib.validate_guardrail(body)
+    flowlib.validate_guardrail(body, body["modelType"])
     return body
 
 
@@ -1285,8 +1289,18 @@ def is_language_failure(obj) -> bool:
     return any(k in text for k in config.LANGUAGE_FAILURE_KEYWORDS)
 
 
+def is_model_failure(text: str) -> bool:
+    """A6: True when a 400 error message points at the generative model."""
+    text = (text or "").lower()
+    return any(k in text for k in config.MODEL_FAILURE_KEYWORDS)
+
+
 def _acxd_fail(exc: AcxdApiError, op: str, body_path: Path | None = None):
     where = f"；请求体: {body_path}" if body_path else ""
+    if exc.status == 400 and is_model_failure(exc.message or ""):
+        logger.error("%s rejected (model): status=%s type=%s message=%s%s", op, exc.status,
+                     exc.error_type, exc.message, where)
+        raise ModelRejectedError(f"{op}: ACXD 拒绝了模型（{exc.message}）", 1) from exc
     if exc.status == 400 and is_language_failure(exc.message or ""):
         logger.error("%s rejected for language reasons: status=%s type=%s message=%s%s", op, exc.status,
                      exc.error_type, exc.message, where)
@@ -1452,9 +1466,10 @@ def _find_guardrail_by_name(client: AcxdClient, name: str):
     return matches[0] if matches else None
 
 
-def upsert_guardrail(client: AcxdClient, cfg: Config, messages: dict, writer: StateWriter) -> str:
+def upsert_guardrail(client: AcxdClient, cfg: Config, messages: dict, writer: StateWriter,
+                     model_type: str | None = None) -> str:
     """Create or (owned / forced) update the input guardrail.  Returns its guardrailId."""
-    body = build_guardrail_body(cfg, messages)
+    body = build_guardrail_body(cfg, messages, model_type)
     path = write_artifact(cfg.out_dir, "acxd_guardrail.json", body, cfg.api_key)
     name = body["name"]
 
@@ -1793,7 +1808,8 @@ def create_build_and_poll(client: AcxdClient, cfg: Config, app_id: str, writer: 
             logger.error("build FAILED: %s (full response: %s)", json.dumps(redact(b), ensure_ascii=False), p)
             if is_language_failure(b):
                 raise LanguageRejectedError(f"build {build_id} FAILED（语言 {cfg.language} 被拒绝，详见 {p}）", 1)
-            raise DeployError(f"build {build_id} FAILED", 1)
+            # A6: any other build failure is retried once with the fallback model.
+            raise ModelRejectedError(f"build {build_id} FAILED（详见 {p}）", 1)
         if time.monotonic() >= deadline:
             logger.error("build %s did not finish within %ss", build_id, cfg.build_timeout)
             raise DeployError(f"build {build_id} 轮询超时", 1)
@@ -2018,24 +2034,37 @@ def run_acxd_phase(cfg: Config, writer: StateWriter, messages: dict):
         _get_reuse_application(client, cfg)
     # Fail on duplicate / foreign same-name applications and a foreign flow before any ACXD write.
     precheck_acxd_names(client, cfg)
-    try:
-        ensure_context_variables(client, cfg, writer)
-        nodes = flowlib.render_acxd_flow(cfg.language, messages, cfg.name_prefix)
-        body = build_flow_body(cfg, nodes)
-        upsert_acxd_flow(client, cfg, body, writer)
-        upsert_out_of_scope_flow(client, cfg, messages, writer)
-        guardrail_id = upsert_guardrail(client, cfg, messages, writer)
-        if cfg.reuse_application:
-            app_id, app_name = reuse_application(client, cfg, body["flowId"], guardrail_id, writer)
-        else:
-            app_id = upsert_application(client, cfg, build_application_body(cfg, messages, guardrail_id), writer)
-            app_name = config.acxd_app_name(cfg.name_prefix)
-            writer.update("acxd", applicationReused=False, applicationName=app_name)
-        build_id = create_build_and_poll(client, cfg, app_id, writer)
-        writer.update("acxd", language=cfg.language)
-        alias = upsert_deployment_and_poll(client, cfg, app_id, build_id, writer)
-    except LanguageRejectedError as exc:
-        raise DeployError(f"{exc}{_language_hint(cfg)}", 1) from exc
+    # A6: Haiku 5.5 first; when ACXD rejects it, the same writes are repeated with Haiku 4.5 (every write
+    # is an idempotent create-or-update by name, so the retry updates what the first attempt created).
+    for attempt, model in enumerate(config.GENERATIVE_MODEL_TYPES):
+        try:
+            return _acxd_writes(client, cfg, writer, messages, model)
+        except LanguageRejectedError as exc:
+            raise DeployError(f"{exc}{_language_hint(cfg)}", 1) from exc
+        except ModelRejectedError as exc:
+            if attempt + 1 == len(config.GENERATIVE_MODEL_TYPES):
+                raise DeployError(f"{exc}；兜底模型 {model} 也失败了", 1) from exc
+            logger.warning("模型 %s 不可用（%s），改用兜底模型 %s 重新写入 flow / guardrail 并重新 build",
+                           model, exc, config.GENERATIVE_MODEL_TYPES[attempt + 1])
+    raise AssertionError("unreachable")
+
+
+def _acxd_writes(client: AcxdClient, cfg: Config, writer: StateWriter, messages: dict, model: str):
+    ensure_context_variables(client, cfg, writer)
+    nodes = flowlib.render_acxd_flow(cfg.language, messages, cfg.name_prefix, model)
+    body = build_flow_body(cfg, nodes)
+    upsert_acxd_flow(client, cfg, body, writer)
+    upsert_out_of_scope_flow(client, cfg, messages, writer)
+    guardrail_id = upsert_guardrail(client, cfg, messages, writer, model)
+    if cfg.reuse_application:
+        app_id, app_name = reuse_application(client, cfg, body["flowId"], guardrail_id, writer)
+    else:
+        app_id = upsert_application(client, cfg, build_application_body(cfg, messages, guardrail_id), writer)
+        app_name = config.acxd_app_name(cfg.name_prefix)
+        writer.update("acxd", applicationReused=False, applicationName=app_name)
+    build_id = create_build_and_poll(client, cfg, app_id, writer)
+    writer.update("acxd", language=cfg.language, modelType=model)
+    alias = upsert_deployment_and_poll(client, cfg, app_id, build_id, writer)
     return app_id, alias, app_name
 
 
@@ -2371,6 +2400,9 @@ def print_summary(cfg: Config, state: dict, target: ConnectTarget | None, header
                      f"({a.get('guardrailId') or '待创建'})")
         if a.get("buildId"):
             lines.append(f"  build:          {a.get('buildId')}（version {a.get('buildVersion')}）")
+        if a.get("modelType"):
+            fallback = "，已改用兜底模型" if a["modelType"] != config.GENERATIVE_MODEL_TYPE else ""
+            lines.append(f"  模型:           {a['modelType']}{fallback}")
         lines.append(f"  部署:           environment={cfg.environment}，deploymentAlias="
                      f"{a.get('deploymentAlias') or '待创建'}")
     lines.append(f"  语言:           {cfg.language}")
@@ -2696,7 +2728,8 @@ def _connect_failure(exc) -> DeployError:
     return DeployError(f"Connect 调用失败: {code}", 1)
 
 
-ACXD_MODEL_LINE = f"  ACXD 模型:      {config.GENERATIVE_MODEL_TYPE}（Generative Journey / Generative Text）"
+ACXD_MODEL_LINE = (f"  ACXD 模型:      {config.GENERATIVE_MODEL_TYPE}（Generative Journey / Generative Text / guardrail；"
+                   f"被拒绝时兜底 {config.GENERATIVE_MODEL_FALLBACK}）")
 
 
 def format_run_parameters(cfg: Config, target: ConnectTarget | None, marks: dict | None = None) -> str:

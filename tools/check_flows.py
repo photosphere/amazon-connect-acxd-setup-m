@@ -2,7 +2,7 @@
 """Independent referential-integrity checker for generated flow JSON (design §7.1 step 5).
 
 The inbound flow must look up the caller in Customer Profiles (every outcome routed) and write
-CustomerName / CustomerPhone / CustomerEmail; the screen pop shows those first, then ServiceType.
+CustomerName / CustomerPhone / CustomerEmail; the screen pop shows those first, then the ACXD fields (FIELDS).
 The ACXD flow must also use Generative Journey / Generative Text with Claude Haiku only,
 contain no User input node, and carry the ServiceType chain (generative_text output -> escalate
 set-context) that the Connect flows consume.  The outOfScope exit must reach an escalate node that
@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 # Independent copies of the expected values (do not import from the project).
-FIELDS = ("ServiceType",)
+FIELDS = ("ServiceType", "ProductCategory", "DeviceName")
 # outOfScope exit of the Generative Journey and the ServiceType its escalate node writes.
 OUT_OF_SCOPE_EXIT = "outOfScope"
 OUT_OF_SCOPE_VALUE = "サービス範囲外"
@@ -39,7 +39,8 @@ NODE_TYPES = {
 }
 CONTINUATION_PARENTS = ("escalate", "redirect")
 # Claude Haiku model id of the reference app (flow Maintplink); every modelType must be this.
-HAIKU_MODEL = "anthropic.claude-haiku-4-5"
+# Every generative node and the guardrail use ONE model: Claude Haiku 5.5, or the Haiku 4.5 fallback.
+HAIKU_MODELS = ("anthropic.claude-haiku-5-5", "anthropic.claude-haiku-4-5")
 # The caller's turns are taken by the Generative Journey: no User input node may exist.
 FORBIDDEN_TYPES = {"user_input"}
 # Real Agentic CX block action type (live Connect flows) and its required ids.
@@ -240,8 +241,8 @@ def check_guardrail_chain(loaded, problems):
     g = loaded[g_name]
     if g.get("trigger") != "input":
         problems.append(f"{g_name}: trigger {g.get('trigger')!r} != 'input'")
-    if g.get("modelType") != HAIKU_MODEL:
-        problems.append(f"{g_name}: modelType {g.get('modelType')!r} is not {HAIKU_MODEL}")
+    if g.get("modelType") not in HAIKU_MODELS:
+        problems.append(f"{g_name}: modelType {g.get('modelType')!r} is not one of {list(HAIKU_MODELS)}")
     rules = g.get("rules") or []
     if not rules:
         problems.append(f"{g_name}: no rules")
@@ -274,20 +275,22 @@ def model_types(obj):
 
 
 def check_generative(name, nodes, problems):
-    """No User input, Haiku everywhere, routed GJ exits, and the data chain of every FIELD."""
+    """No User input, one Haiku model (5.5 or the 4.5 fallback) everywhere, routed GJ exits, and the data chain of every FIELD."""
     for key, node in nodes.items():
         if node.get("type") in FORBIDDEN_TYPES:
             problems.append(f"{name}: node {key} has forbidden type {node.get('type')}")
-    for model in model_types(nodes):
-        if model != HAIKU_MODEL:
-            problems.append(f"{name}: modelType {model!r} is not {HAIKU_MODEL}")
+    models = set(model_types(nodes))
+    for model in sorted(models - set(HAIKU_MODELS), key=str):
+        problems.append(f"{name}: modelType {model!r} is not one of {list(HAIKU_MODELS)}")
+    if len(models) > 1:
+        problems.append(f"{name}: generative nodes use different models {sorted(models, key=str)}")
     gjs = [(k, n) for k, n in nodes.items() if n.get("type") == "generative_journey"]
     if len(gjs) != 1:
         problems.append(f"{name}: expected exactly 1 generative_journey node, found {len(gjs)}")
     for key, node in gjs:
         gj = (node.get("metadata") or {}).get("generativeJourney") or {}
-        if gj.get("modelType") != HAIKU_MODEL:
-            problems.append(f"{name}: generative_journey {key} has no {HAIKU_MODEL} modelType")
+        if gj.get("modelType") not in HAIKU_MODELS:
+            problems.append(f"{name}: generative_journey {key} has no Haiku modelType")
         routed = set()
         for c in node.get("childNodes") or []:
             for cond in c.get("conditions") or []:
