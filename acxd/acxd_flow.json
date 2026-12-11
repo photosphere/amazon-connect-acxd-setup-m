@@ -156,32 +156,78 @@
       "modalities": {},
       "metadata": {"name": "ExtractDeviceName", "stateModifications": [], "generativeText": "{{GT_DEVICE_NAME}}"},
       "childNodes": [
-        {
-          "nodeId": "a0d0f1a0-0000-4000-8000-000000000009",
-          "name": "",
-          "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "success"}}]
-        },
-        {
-          "nodeId": "a0d0f1a0-0000-4000-8000-000000000009",
-          "name": "",
-          "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "timeout"}}]
-        },
-        {
-          "nodeId": "a0d0f1a0-0000-4000-8000-000000000009",
-          "name": "",
-          "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "failure"}}]
-        }
+        {"nodeId": "a0d0f1a0-0000-4000-8000-000000000012", "name": "", "conditions": [{"left": {"type": "system", "name": "System.gjConditionIndex"}, "operator": "eq", "right": {"type": "constant", "value": 1}}]},
+        {"nodeId": "a0d0f1a0-0000-4000-8000-00000000000d", "name": "", "conditions": [{"left": {"type": "local", "name": "ServiceType"}, "operator": "eq", "right": {"type": "constant", "value": "修理受付-SMS"}}]},
+        {"nodeId": "a0d0f1a0-0000-4000-8000-00000000000e", "name": "", "conditions": [{"left": {"type": "local", "name": "ServiceType"}, "operator": "eq", "right": {"type": "constant", "value": "お問合せ-SMS"}}]},
+        {"nodeId": "a0d0f1a0-0000-4000-8000-00000000000f", "name": "", "conditions": [{"left": {"type": "local", "name": "ServiceType"}, "operator": "suffix", "right": {"type": "constant", "value": "-Callback"}}]},
+        {"nodeId": "a0d0f1a0-0000-4000-8000-000000000010", "name": "", "conditions": [{"left": {"type": "local", "name": "ServiceType"}, "operator": "eq", "right": {"type": "constant", "value": "修理キャンセル"}}]},
+        {"nodeId": "a0d0f1a0-0000-4000-8000-000000000011", "name": "", "conditions": [{"left": {"type": "local", "name": "ServiceType"}, "operator": "eq", "right": {"type": "constant", "value": "訪問日変更"}}]},
+        {"nodeId": "a0d0f1a0-0000-4000-8000-000000000009", "name": "", "conditions": []}
       ],
       "canvasMetadata": {"x": 400, "y": 1300}
     },
     "a0d0f1a0-0000-4000-8000-000000000009": {
       "nodeId": "a0d0f1a0-0000-4000-8000-000000000009",
       "type": "escalate",
-      "messages": [],
+      "messages": [{"messageId": "a0d0f1a0-0000-4000-8000-000000000109", "type": "text", "body": "{{MSG_CLOSING_OPERATOR}}", "skipTranslation": false, "metadata": {}}],
       "modalities": {},
       "metadata": "{{ESCALATE_NODE_METADATA}}",
       "childNodes": [{"name": "", "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "continuation"}}]}],
       "canvasMetadata": {"x": 400, "y": 1550}
+    },
+    "a0d0f1a0-0000-4000-8000-000000000012": {
+      "nodeId": "a0d0f1a0-0000-4000-8000-000000000012",
+      "type": "escalate",
+      "messages": [{"messageId": "a0d0f1a0-0000-4000-8000-000000000112", "type": "text", "body": "{{MSG_CLOSING_HANDOFF}}", "skipTranslation": false, "metadata": {}}],
+      "modalities": {},
+      "metadata": "{{ESCALATE_HANDOFF_METADATA}}",
+      "childNodes": [{"name": "", "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "continuation"}}]}],
+      "canvasMetadata": {"x": 0, "y": 1550}
+    },
+    "a0d0f1a0-0000-4000-8000-00000000000d": {
+      "nodeId": "a0d0f1a0-0000-4000-8000-00000000000d",
+      "type": "escalate",
+      "messages": [{"messageId": "a0d0f1a0-0000-4000-8000-00000000010d", "type": "text", "body": "{{MSG_CLOSING_REPAIR_SMS}}", "skipTranslation": false, "metadata": {}}],
+      "modalities": {},
+      "metadata": "{{ESCALATE_REPAIR_SMS_METADATA}}",
+      "childNodes": [{"name": "", "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "continuation"}}]}],
+      "canvasMetadata": {"x": 800, "y": 1550}
+    },
+    "a0d0f1a0-0000-4000-8000-00000000000e": {
+      "nodeId": "a0d0f1a0-0000-4000-8000-00000000000e",
+      "type": "escalate",
+      "messages": [{"messageId": "a0d0f1a0-0000-4000-8000-00000000010e", "type": "text", "body": "{{MSG_CLOSING_INQUIRY_SMS}}", "skipTranslation": false, "metadata": {}}],
+      "modalities": {},
+      "metadata": "{{ESCALATE_INQUIRY_SMS_METADATA}}",
+      "childNodes": [{"name": "", "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "continuation"}}]}],
+      "canvasMetadata": {"x": 1200, "y": 1550}
+    },
+    "a0d0f1a0-0000-4000-8000-00000000000f": {
+      "nodeId": "a0d0f1a0-0000-4000-8000-00000000000f",
+      "type": "escalate",
+      "messages": [{"messageId": "a0d0f1a0-0000-4000-8000-00000000010f", "type": "text", "body": "{{MSG_CLOSING_CALLBACK}}", "skipTranslation": false, "metadata": {}}],
+      "modalities": {},
+      "metadata": "{{ESCALATE_CALLBACK_METADATA}}",
+      "childNodes": [{"name": "", "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "continuation"}}]}],
+      "canvasMetadata": {"x": 1600, "y": 1550}
+    },
+    "a0d0f1a0-0000-4000-8000-000000000010": {
+      "nodeId": "a0d0f1a0-0000-4000-8000-000000000010",
+      "type": "escalate",
+      "messages": [{"messageId": "a0d0f1a0-0000-4000-8000-000000000110", "type": "text", "body": "{{MSG_CLOSING_CANCEL}}", "skipTranslation": false, "metadata": {}}],
+      "modalities": {},
+      "metadata": "{{ESCALATE_CANCEL_METADATA}}",
+      "childNodes": [{"name": "", "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "continuation"}}]}],
+      "canvasMetadata": {"x": 2000, "y": 1550}
+    },
+    "a0d0f1a0-0000-4000-8000-000000000011": {
+      "nodeId": "a0d0f1a0-0000-4000-8000-000000000011",
+      "type": "escalate",
+      "messages": [{"messageId": "a0d0f1a0-0000-4000-8000-000000000111", "type": "text", "body": "{{MSG_CLOSING_RESCHEDULE}}", "skipTranslation": false, "metadata": {}}],
+      "modalities": {},
+      "metadata": "{{ESCALATE_RESCHEDULE_METADATA}}",
+      "childNodes": [{"name": "", "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "continuation"}}]}],
+      "canvasMetadata": {"x": 2400, "y": 1550}
     },
     "a0d0f1a0-0000-4000-8000-00000000000a": {
       "nodeId": "a0d0f1a0-0000-4000-8000-00000000000a",

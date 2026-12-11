@@ -161,9 +161,11 @@ class MessageTests(unittest.TestCase):
             self.assertEqual(set(msgs), {"welcome", "journey_prompt", "exit_details_collected",
                                          "exit_human_handoff", "exit_callback_request",
                                          "exit_cancel_or_reschedule", "exit_out_of_scope", "retry",
-                                         "out_of_scope", "extract"}, lang)
+                                         "out_of_scope", "closing", "fallback", "extract"}, lang)
             self.assertEqual(set(msgs["extract"]), set(config.FIELDS), lang)
-            texts = [v for k, v in msgs.items() if k != "extract"] + list(msgs["extract"].values())
+            self.assertEqual(list(msgs["closing"]), list(config.CLOSING_ESCALATE_NAMES), lang)
+            texts = ([v for k, v in msgs.items() if k not in ("extract", "closing")]
+                     + list(msgs["extract"].values()) + list(msgs["closing"].values()))
             for text in texts:
                 self.assertIsInstance(text, str)
                 self.assertTrue(text.strip(), lang)
@@ -378,7 +380,13 @@ class RenderFlowTests(unittest.TestCase):
             for e in gj["exitConditions"]:
                 self.assertIn(e["name"], gj["prompt"])
             self.assertEqual(gj["prompt"], acxd["journey_prompt"])
-            self.assertEqual(gj["tools"], [])
+            # A26: one dataRequest tool, the dummy checkWaitTime the prompt tells the journey to call.
+            self.assertEqual(gj["tools"], [flowlib.check_wait_time_tool(PREFIX)])
+            tool = gj["tools"][0]
+            self.assertEqual((tool["type"], tool["dataRequest"]["type"]), ("dataRequest", "custom"))
+            self.assertEqual(tool["dataRequest"]["toolName"], "checkWaitTime")
+            self.assertIn(tool["dataRequest"]["toolName"], gj["prompt"])
+            self.assertEqual(tool["dataRequest"]["dataRequestId"], config.acxd_check_wait_time_id(PREFIX))
             for k, v in config.GENERATIVE_JOURNEY_SETTINGS.items():
                 self.assertEqual(gj[k], v)
             self.assertEqual(node["messages"], [])
@@ -416,7 +424,7 @@ class RenderFlowTests(unittest.TestCase):
             self.assertEqual([nodes[k]["metadata"]["generativeText"]["name"] for k in gts], list(config.FIELDS))
             self.assertEqual([nodes[k]["metadata"]["name"] for k in gts],
                              ["ExtractServiceType", "ExtractProductCategory", "ExtractDeviceName"])
-            for k, nxt, f in zip(gts, [N("0b"), N("0c"), N("09")], config.FIELDS):
+            for k, nxt, f in zip(gts[:2], [N("0b"), N("0c")], config.FIELDS):
                 node = nodes[k]
                 gt = node["metadata"]["generativeText"]
                 self.assertEqual(gt["modelType"], config.GENERATIVE_MODEL_TYPE)
@@ -426,6 +434,79 @@ class RenderFlowTests(unittest.TestCase):
                     self.assertEqual(gt[kk], v)
                 self.assertEqual([(c["conditions"][0], c["nodeId"]) for c in node["childNodes"]],
                                  [(status_cond(s), nxt) for s in ("success", "timeout", "failure")])
+            self.assertEqual(nodes[N("0c")]["metadata"]["generativeText"]["prompt"],
+                             MESSAGES[lang]["acxd"]["extract"]["DeviceName"])
+
+    def test_closing_routes(self):  # A24
+        """ExtractDeviceName routes to one closing escalate node per outcome; the default goes last."""
+        def local_cond(op, value):
+            return {"left": {"type": "local", "name": "ServiceType"}, "operator": op,
+                    "right": {"type": "constant", "value": value}}
+        for lang in config.SUPPORTED_LANGUAGES:
+            nodes = flowlib.render_acxd_flow(lang, MESSAGES, PREFIX)
+            children = nodes[N("0c")]["childNodes"]
+            name = {k: n["metadata"].get("name") for k, n in nodes.items()}
+            got = [(c["conditions"], name[c["nodeId"]]) for c in children]
+            want = [([gj_cond(1)], "EscalateHandoff")]
+            want += [([local_cond(op, v)], config.CLOSING_ESCALATE_NAMES[k])
+                     for k, (op, v) in config.CLOSING_ROUTES.items()]
+            want += [([], "EscalateToAgent")]
+            self.assertEqual(got, want, lang)
+            self.assertEqual(config.GJ_EXIT_CONDITION_NAMES[1], "humanHandoff")
+            # Every routed value is an output of the ServiceType extraction prompt.
+            extract = MESSAGES[lang]["acxd"]["extract"]["ServiceType"]
+            for op, value in config.CLOSING_ROUTES.values():
+                self.assertIn(value, extract, (lang, value))
+            # One escalate per closing key: its fixed message and the FIELDS state modifications.
+            closing = MESSAGES[lang]["acxd"]["closing"]
+            for key, node_name in config.CLOSING_ESCALATE_NAMES.items():
+                [esc] = [n for n in nodes.values() if n["metadata"].get("name") == node_name]
+                self.assertEqual(esc["type"], "escalate")
+                self.assertEqual([m["body"] for m in esc["messages"]], [closing[key]], (lang, key))
+                self.assertEqual(esc["metadata"]["stateModifications"],
+                                 [config.state_mod_set_context(f) for f in config.FIELDS])
+                self.assertEqual(len(esc["childNodes"]), 1)
+                self.assertTrue(flowlib._is_continuation_child(esc["childNodes"][0]))
+
+    def test_journey_exits_silently(self):  # A24
+        """The journey is told not to speak in its exit turn; the closing lines live on the escalates."""
+        for lang in config.SUPPORTED_LANGUAGES:
+            acxd = MESSAGES[lang]["acxd"]
+            prompt = acxd["journey_prompt"]
+            self.assertNotIn("とだけ言い", prompt)
+            self.assertNotIn("退出前に以下を案内する", prompt)
+            self.assertNotIn("復唱してから退出", prompt)
+            self.assertNotIn("ごく短い復唱だけを言い", prompt)
+            self.assertGreaterEqual(prompt.count("プラットフォームが自動で再生"), 5)
+            for key in ("exit_details_collected", "exit_callback_request", "exit_cancel_or_reschedule"):
+                self.assertNotIn("伝え終えた", acxd[key])
+                self.assertNotIn("復唱し終えた", acxd[key])
+            # The scripted lines the prompt lists are exactly the ones the escalate nodes play.
+            for key in ("repair_sms", "callback", "cancel", "reschedule"):
+                line = acxd["closing"][key].replace("お電話ありがとうございました。", "")
+                self.assertIn(line, prompt, (lang, key))
+
+    def test_check_wait_time_body(self):  # A26
+        body = flowlib.check_wait_time_body(PREFIX)
+        self.assertEqual(body["dataRequestId"], PREFIX + "CheckWaitTime")
+        self.assertRegex(body["dataRequestId"], r"^[A-Za-z0-9]+$")  # SDK: alphanumeric only
+        self.assertEqual(body["webhook"]["implementation"], "inline-static")
+        self.assertEqual(json.loads(body["webhook"]["code"]), config.CHECK_WAIT_TIME_RESPONSE)
+        self.assertEqual(body["responseSchema"]["properties"],
+                         {"callbackAvailable": {"type": "boolean", "isSensitive": False}})
+        self.assertIn(config.OWNER_TAG, body["metadata"]["tags"])
+        # No callback handling exists on the Connect side, so the dummy never offers callback.
+        self.assertIs(config.CHECK_WAIT_TIME_RESPONSE["callbackAvailable"], False)
+
+    def test_fallback_flow(self):  # A25
+        for lang in config.SUPPORTED_LANGUAGES:
+            nodes = flowlib.render_fallback_flow(lang, MESSAGES)
+            self.assertEqual([n["type"] for n in nodes.values()], ["start", "escalate"])
+            start, esc = nodes.values()
+            self.assertEqual(start["childNodes"][0]["nodeId"], esc["nodeId"])
+            self.assertEqual([m["body"] for m in esc["messages"]], [MESSAGES[lang]["acxd"]["fallback"]])
+            self.assertEqual(esc["metadata"], config.ESCALATE_FALLBACK_METADATA)
+            self.assertTrue(flowlib._is_continuation_child(esc["childNodes"][0]))
 
     def test_data_chain_to_escalate(self):
         for lang in config.SUPPORTED_LANGUAGES:
@@ -435,8 +516,8 @@ class RenderFlowTests(unittest.TestCase):
             self.assertEqual(esc["metadata"]["stateModifications"], [
                 {"type": "context", "name": f, "modification": "set",
                  "value": {"type": "constant", "value": "{" + f + ":NLX.Local}"}} for f in config.FIELDS])
-            # No transfer line: the journey already spoke the closing line (SMS / callback / handoff).
-            self.assertEqual(esc["messages"], [])
+            # A24: the journey's exit-turn words are not played, so the escalate plays its own line.
+            self.assertEqual([m["body"] for m in esc["messages"]], [MESSAGES[lang]["acxd"]["closing"]["operator"]])
         self.assertEqual(flowlib.field_attributes(),
                          {f: "$.AgenticCX.ContextVariables." + f for f in config.FIELDS})
 
@@ -495,12 +576,16 @@ class RenderFlowTests(unittest.TestCase):
             produced = {n["metadata"]["generativeText"]["name"] for n in nodes.values()
                         if n["type"] == "generative_text"}
             esc = [n for n in nodes.values() if n["type"] == "escalate"]
-            self.assertEqual(len(esc), 2)  # in-scope escalate + outOfScope escalate
-            set_ctx = {m["name"]: m["value"]["value"] for m in nodes[N("09")]["metadata"]["stateModifications"]
-                       if m["type"] == "context" and m["modification"] == "set"}
-            for v in consumed:
-                self.assertIn(v, produced, (lang, v))
-                self.assertEqual(set_ctx.get(v), "{" + v + ":NLX.Local}", (lang, v))
+            # One closing escalate per CLOSING_ESCALATE_NAMES key + the outOfScope escalate.
+            self.assertEqual(len(esc), len(config.CLOSING_ESCALATE_NAMES) + 1)
+            for node in esc:
+                if node["metadata"]["name"] == "EscalateOutOfScope":
+                    continue
+                set_ctx = {m["name"]: m["value"]["value"] for m in node["metadata"]["stateModifications"]
+                           if m["type"] == "context" and m["modification"] == "set"}
+                for v in consumed:
+                    self.assertIn(v, produced, (lang, v))
+                    self.assertEqual(set_ctx.get(v), "{" + v + ":NLX.Local}", (lang, v, node["metadata"]["name"]))
 
     def test_all_model_types_haiku(self):
         def walk(obj):
@@ -569,7 +654,7 @@ class RenderFlowTests(unittest.TestCase):
     def test_message_ids_unique_uuid4(self):
         nodes = flowlib.render_acxd_flow("ja-JP", MESSAGES, PREFIX)
         ids = [m["messageId"] for n in nodes.values() for m in n.get("messages") or []]
-        self.assertEqual(len(ids), 3)  # welcome, retry, out-of-scope
+        self.assertEqual(len(ids), 3 + len(config.CLOSING_ESCALATE_NAMES))  # welcome, retry, out-of-scope, closings
         self.assertEqual(len(set(ids)), len(ids))
         for mid in ids:
             self.assertRegex(mid, flowlib.UUID4_RE)

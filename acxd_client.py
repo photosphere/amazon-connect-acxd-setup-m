@@ -274,6 +274,21 @@ class AcxdClient:
             raise AcxdReadOnlyViolation("preflight is read-only: TestGuardrail")
         return self._request("POST", f"/sdk/guardrails/{self._q(guardrail_id)}/test", body, op="TestGuardrail")
 
+    # -- data requests (paths from the SDK schemas) ---------------------------
+    def list_data_requests(self):
+        return self._paginate("/sdk/data-requests", "ListDataRequests")
+
+    def get_data_request(self, data_request_id):
+        return self._request("GET", f"/sdk/data-requests/{self._q(data_request_id)}", op="GetDataRequest")
+
+    def create_data_request(self, body):
+        return self._request("POST", "/sdk/data-requests", body, retry_policy="throttle_only",
+                             op="CreateDataRequest")
+
+    def update_data_request(self, data_request_id, body):
+        return self._request("PATCH", f"/sdk/data-requests/{self._q(data_request_id)}", body,
+                             op="UpdateDataRequest")
+
     # -- applications --------------------------------------------------------
 
     def list_applications(self):

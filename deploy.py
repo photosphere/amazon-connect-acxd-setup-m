@@ -117,7 +117,8 @@ PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{2,30}$")
 FLOW_ID_RE = re.compile(r"^[A-Za-z0-9]{3,64}$")
 DEPLOYMENT_ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
-STEP_NAMES = ("ensure_context_variables", "upsert_acxd_flow", "upsert_out_of_scope_flow", "upsert_guardrail",
+STEP_NAMES = ("ensure_context_variables", "upsert_check_wait_time", "upsert_acxd_flow", "upsert_out_of_scope_flow", "upsert_fallback_flow",
+              "upsert_guardrail",
               "upsert_application", "create_build", "upsert_deployment", "upsert_screenpop_flow",
               "upsert_inbound_flow")
 
@@ -461,8 +462,8 @@ def name_prefix_problem(prefix: str) -> str | None:
     (reference flows use free-text node names, .agents/tasks/genjourney-evidence/)."""
     if not PREFIX_RE.match(prefix):
         return f"必须匹配 {PREFIX_RE.pattern}"
-    if not FLOW_ID_RE.match(config.acxd_flow_id(prefix)) or not FLOW_ID_RE.match(
-            config.acxd_out_of_scope_flow_id(prefix)):
+    if not all(FLOW_ID_RE.match(f(prefix)) for f in (config.acxd_flow_id, config.acxd_out_of_scope_flow_id,
+                                                    config.acxd_fallback_flow_id)):
         return "生成的 ACXD flowId 不合法"
     if len(config.acxd_guardrail_name(prefix)) > config.GUARDRAIL_LIMITS["name"]:
         return f"生成的 guardrail 名称超过 {config.GUARDRAIL_LIMITS['name']} 个字符"
@@ -477,6 +478,7 @@ def prefix_resource_names(prefix: str) -> list:
         ("flow", "ACXD flowId", config.acxd_flow_id(prefix)),
         ("journey", "Generative Journey 节点", config.acxd_journey_name(prefix)),
         ("oosflow", "ACXD 范围外 flowId", config.acxd_out_of_scope_flow_id(prefix)),
+        ("fbflow", "ACXD fallback flowId", config.acxd_fallback_flow_id(prefix)),
         ("guardrail", "ACXD 输入 guardrail", config.acxd_guardrail_name(prefix)),
         ("app", "ACXD 应用名", config.acxd_app_name(prefix)),
         ("screenpop", "Connect screenpop 流", config.screenpop_flow_name(prefix)),
@@ -484,7 +486,7 @@ def prefix_resource_names(prefix: str) -> list:
     ]
 
 
-ACXD_PREFIX_KEYS = ("flow", "journey", "oosflow", "guardrail", "app")
+ACXD_PREFIX_KEYS = ("flow", "journey", "oosflow", "fbflow", "guardrail", "app")
 CONNECT_PREFIX_KEYS = ("screenpop", "inbound")
 
 
@@ -833,7 +835,8 @@ def empty_state(cfg: Config) -> dict:
             "flowNodeIdsRemapped": None, "buildId": None, "buildVersion": None,
             "deploymentId": None, "environment": cfg.environment, "deploymentAlias": None,
             "applicationReused": None, "applicationName": None, "previousWelcomeFlowId": None,
-            "language": None, "outOfScopeFlowId": None, "guardrailId": None,
+            "language": None, "outOfScopeFlowId": None, "fallbackFlowId": None, "checkWaitTimeId": None,
+            "guardrailId": None,
         },
         "connect": {
             "instanceId": cfg.instance_id, "instanceArn": cfg.instance_arn, "instanceAlias": None,
@@ -986,6 +989,20 @@ def build_out_of_scope_flow_body(cfg: Config, nodes: dict) -> dict:
     }
 
 
+def build_fallback_flow_body(cfg: Config, nodes: dict) -> dict:
+    """<prefix>Fallback: the application's ACXD.Fallback default flow (Japanese apology + escalate, A25)."""
+    return {
+        "flowId": config.acxd_fallback_flow_id(cfg.name_prefix),
+        "description": "Fallback ending: apology message, escalate (Connect queues the contact)",
+        "mainLanguageCode": cfg.language,
+        "languageCodes": [cfg.language],
+        "slotTypes": [],
+        "contextVariables": copy.deepcopy(config.FLOW_SCOPED_CONTEXT_VARIABLES),
+        "nodes": nodes,
+        "metadata": copy.deepcopy(config.FLOW_METADATA),
+    }
+
+
 def build_guardrail_body(cfg: Config, messages: dict, model_type: str | None = None) -> dict:
     """Input guardrail: religion (llmJudge) and other brands (keyword), both routed to <prefix>OutOfScope."""
     content = messages[cfg.language]["guardrail"]
@@ -1020,12 +1037,14 @@ def build_application_body(cfg: Config, messages: dict, guardrail_id: str) -> di
     flow_ref = {"flowId": config.acxd_flow_id(cfg.name_prefix)}
     # The guardrail route target must be part of the application (and of its builds).
     oos_ref = {"flowId": config.acxd_out_of_scope_flow_id(cfg.name_prefix)}
-    default_flows_sdk = {"welcome": flow_ref}  # SDK member names
+    # A25: our Japanese fallback replaces the platform's English one.
+    fallback_ref = {"flowId": config.acxd_fallback_flow_id(cfg.name_prefix)}
+    default_flows_sdk = {"welcome": flow_ref, "fallback": fallback_ref}  # SDK member names
     default_flows = {config.DEFAULT_FLOWS_WIRE_NAMES[k]: copy.deepcopy(v) for k, v in default_flows_sdk.items()}
     return {
         "name": config.acxd_app_name(cfg.name_prefix),
         "description": messages[cfg.language]["application_description"],
-        "flows": [copy.deepcopy(flow_ref), oos_ref],
+        "flows": [copy.deepcopy(flow_ref), oos_ref, copy.deepcopy(fallback_ref)],
         "settings": {
             "languageCode": cfg.language,
             "languageCodes": [cfg.language],
@@ -1039,19 +1058,22 @@ def build_application_body(cfg: Config, messages: dict, guardrail_id: str) -> di
 
 
 def build_reuse_application_patch(existing: dict, flow_id: str, out_of_scope_flow_id: str,
-                                  guardrail_id: str) -> dict:
-    """UpdateApplication body for --reuse-acxd-application: append our two flows, point Welcome at the
-    intake flow and add our guardrail to the application's guardrails (existing ones are kept).
+                                  guardrail_id: str, fallback_flow_id: str | None = None) -> dict:
+    """UpdateApplication body for --reuse-acxd-application: append our flows, point Welcome at the
+    intake flow (and Fallback at fallback_flow_id when given, A25) and add our guardrail to the
+    application's guardrails (existing ones are kept).
 
     Everything else in settings is kept verbatim; name, description, metadata, deploymentSettings
     and the read-only timestamps are deliberately not sent.
     """
     flows = [copy.deepcopy(f) for f in existing.get("flows") or []]
-    for fid in (flow_id, out_of_scope_flow_id):
-        if not any(isinstance(f, dict) and f.get("flowId") == fid for f in flows):
+    for fid in (flow_id, out_of_scope_flow_id, fallback_flow_id):
+        if fid and not any(isinstance(f, dict) and f.get("flowId") == fid for f in flows):
             flows.append({"flowId": fid})
     settings = copy.deepcopy(existing.get("settings") or {})
     settings.setdefault("defaultFlows", {})[config.DEFAULT_FLOWS_WIRE_NAMES["welcome"]] = {"flowId": flow_id}
+    if fallback_flow_id:
+        settings["defaultFlows"][config.DEFAULT_FLOWS_WIRE_NAMES["fallback"]] = {"flowId": fallback_flow_id}
     guardrails = settings.get("guardrails") or []
     if not any(isinstance(g, dict) and g.get("guardrailId") == guardrail_id for g in guardrails):
         guardrails = guardrails + [{"guardrailId": guardrail_id}]
@@ -1187,17 +1209,20 @@ def run_dry(cfg: Config) -> int:
     if cfg.acxd_phase:
         bodies = build_context_variable_bodies()
         write_artifact(out, "acxd_context_variables.json", bodies, secret)
+        write_artifact(out, "acxd_check_wait_time.json", flowlib.check_wait_time_body(cfg.name_prefix), secret)
         nodes = flowlib.render_acxd_flow(cfg.language, messages, cfg.name_prefix)
         write_artifact(out, "acxd_flow.json", build_flow_body(cfg, nodes), secret)
         oos_nodes = flowlib.render_out_of_scope_flow(cfg.language, messages)
         write_artifact(out, "acxd_out_of_scope_flow.json", build_out_of_scope_flow_body(cfg, oos_nodes), secret)
+        fb_nodes = flowlib.render_fallback_flow(cfg.language, messages)
+        write_artifact(out, "acxd_fallback_flow.json", build_fallback_flow_body(cfg, fb_nodes), secret)
         write_artifact(out, "acxd_guardrail.json", build_guardrail_body(cfg, messages), secret)
         if cfg.reuse_application:
             lang = cfg.language
             patch = build_reuse_application_patch(
                 {"flows": [], "settings": {"languageCode": lang, "languageCodes": [lang]}},
                 config.acxd_flow_id(cfg.name_prefix), config.acxd_out_of_scope_flow_id(cfg.name_prefix),
-                DRYRUN_GUARDRAIL_ID)
+                DRYRUN_GUARDRAIL_ID, config.acxd_fallback_flow_id(cfg.name_prefix))
             write_artifact(out, "acxd_application.json", patch, secret)
             logger.warning("dry-run: reuse mode merges with the live application settings at run time; "
                            "use --preflight to render the real merged body")
@@ -1211,6 +1236,7 @@ def run_dry(cfg: Config) -> int:
         write_artifact(out, "acxd_deployment.json", build_deployment_body(cfg, DRYRUN_BUILD_ID), secret)
         writer.update("acxd", contextVariables=list(config.FIELDS), flowId=config.acxd_flow_id(cfg.name_prefix),
                       outOfScopeFlowId=config.acxd_out_of_scope_flow_id(cfg.name_prefix),
+                      fallbackFlowId=config.acxd_fallback_flow_id(cfg.name_prefix),
                       guardrailId=DRYRUN_GUARDRAIL_ID, applicationId=dry_app_id, flowNodeIdsRemapped=None, buildId=DRYRUN_BUILD_ID,
                       buildVersion=build_body["version"], deploymentId=DRYRUN_DEPLOYMENT_ID,
                       applicationReused=cfg.reuse_application, applicationName=dry_app_name)
@@ -1456,6 +1482,60 @@ def upsert_out_of_scope_flow(client: AcxdClient, cfg: Config, messages: dict, wr
     return body["flowId"]
 
 
+def check_data_request_owned(client: AcxdClient, cfg: Config, data_request_id: str) -> str:
+    """GetDataRequest (read-only) of an existing Data request with the derived id.  Same results as above."""
+    try:
+        doc = client.get_data_request(data_request_id)
+    except AcxdApiError as exc:
+        if exc.status == 404:
+            logger.warning("ACXD data request %s disappeared before the ownership check", data_request_id)
+            return APP_MISSING
+        _acxd_fail(exc, "GetDataRequest")
+    tags = ((doc.get("metadata") or {}).get("tags")) if isinstance(doc, dict) else None
+    return _ownership_verdict(cfg, "ACXD data request", data_request_id, data_request_id, metadata_owned(doc),
+                              f"metadata.tags={tags}", "")
+
+
+def upsert_check_wait_time(client: AcxdClient, cfg: Config, writer: StateWriter) -> str:
+    """A26: create or (owned / forced) update the dummy checkWaitTime Data request.  Runs before the
+    intake flow is written, because its Generative Journey tool refers to this dataRequestId."""
+    body = flowlib.check_wait_time_body(cfg.name_prefix)
+    path = write_artifact(cfg.out_dir, "acxd_check_wait_time.json", body, cfg.api_key)
+    did = body["dataRequestId"]
+    patch = {k: v for k, v in body.items() if k != "dataRequestId"}
+
+    def find():
+        return next((d for d in client.list_data_requests() if d.get("dataRequestId") == did), None)
+
+    try:
+        if find() is not None:
+            logger.info("ACXD data request %s exists; updating", did)
+            if check_data_request_owned(client, cfg, did) == APP_MISSING:
+                client.create_data_request(body)
+            else:
+                client.update_data_request(did, patch)
+        else:
+            kind, _ = _create_with_recovery("CreateDataRequest", lambda: client.create_data_request(body), find)
+            if kind != "created":
+                check_data_request_owned(client, cfg, did)
+                client.update_data_request(did, patch)
+    except AcxdApiError as exc:
+        _acxd_fail(exc, "UpsertDataRequest", path)
+    logger.info("ACXD checkWaitTime data request=%s (callbackAvailable=%s)", did,
+                config.CHECK_WAIT_TIME_RESPONSE.get("callbackAvailable"))
+    writer.update("acxd", checkWaitTimeId=did)
+    writer.step("upsert_check_wait_time")
+    return did
+
+
+def upsert_fallback_flow(client: AcxdClient, cfg: Config, messages: dict, writer: StateWriter) -> str:
+    body = build_fallback_flow_body(cfg, flowlib.render_fallback_flow(cfg.language, messages))
+    _upsert_flow(client, cfg, body, "acxd_fallback_flow.json")
+    writer.update("acxd", fallbackFlowId=body["flowId"])
+    writer.step("upsert_fallback_flow")
+    return body["flowId"]
+
+
 def _find_guardrail_by_name(client: AcxdClient, name: str):
     """The single guardrail named `name`, or None.  More than one -> DeployError (exit 1)."""
     matches = [g for g in client.list_guardrails() if g.get("name") == name]
@@ -1613,9 +1693,13 @@ def precheck_acxd_names(client: AcxdClient, cfg: Config) -> None:
             existing = _find_application_by_name(client, name)
             if existing is not None and existing.get("applicationId"):
                 check_application_owned(client, cfg, existing["applicationId"], name)
-        for flow_id in (config.acxd_flow_id(cfg.name_prefix), config.acxd_out_of_scope_flow_id(cfg.name_prefix)):
+        for flow_id in (config.acxd_flow_id(cfg.name_prefix), config.acxd_out_of_scope_flow_id(cfg.name_prefix),
+                        config.acxd_fallback_flow_id(cfg.name_prefix)):
             if _flow_listed(client, flow_id):
                 check_acxd_flow_owned(client, cfg, flow_id)
+        cwt_id = config.acxd_check_wait_time_id(cfg.name_prefix)
+        if any(d.get("dataRequestId") == cwt_id for d in client.list_data_requests()):
+            check_data_request_owned(client, cfg, cwt_id)
         gname = config.acxd_guardrail_name(cfg.name_prefix)
         guardrail = _find_guardrail_by_name(client, gname)
         if guardrail is not None and guardrail.get("guardrailId"):
@@ -1757,7 +1841,7 @@ def reuse_application(client: AcxdClient, cfg: Config, flow_id: str, guardrail_i
     app_name = existing.get("name")
     write_artifact(cfg.out_dir, "acxd_application_before.json", redact(existing), cfg.api_key)
     body = build_reuse_application_patch(existing, flow_id, config.acxd_out_of_scope_flow_id(cfg.name_prefix),
-                                         guardrail_id)
+                                         guardrail_id, config.acxd_fallback_flow_id(cfg.name_prefix))
     path = write_artifact(cfg.out_dir, "acxd_application.json", body, cfg.api_key)
     welcome_key = config.DEFAULT_FLOWS_WIRE_NAMES["welcome"]
     previous = (((existing.get("settings") or {}).get("defaultFlows") or {}).get(welcome_key) or {}).get("flowId")
@@ -2051,10 +2135,12 @@ def run_acxd_phase(cfg: Config, writer: StateWriter, messages: dict):
 
 def _acxd_writes(client: AcxdClient, cfg: Config, writer: StateWriter, messages: dict, model: str):
     ensure_context_variables(client, cfg, writer)
+    upsert_check_wait_time(client, cfg, writer)
     nodes = flowlib.render_acxd_flow(cfg.language, messages, cfg.name_prefix, model)
     body = build_flow_body(cfg, nodes)
     upsert_acxd_flow(client, cfg, body, writer)
     upsert_out_of_scope_flow(client, cfg, messages, writer)
+    upsert_fallback_flow(client, cfg, messages, writer)
     guardrail_id = upsert_guardrail(client, cfg, messages, writer, model)
     if cfg.reuse_application:
         app_id, app_name = reuse_application(client, cfg, body["flowId"], guardrail_id, writer)
@@ -2395,7 +2481,8 @@ def print_summary(cfg: Config, state: dict, target: ConnectTarget | None, header
         app_name = a.get("applicationName") or config.acxd_app_name(cfg.name_prefix)
         lines.append(f"  ACXD 应用:      {app_name} ({a.get('applicationId') or '待创建'})")
         lines.append(f"  ACXD flow:      {a.get('flowId') or config.acxd_flow_id(cfg.name_prefix)}，"
-                     f"范围外 {a.get('outOfScopeFlowId') or config.acxd_out_of_scope_flow_id(cfg.name_prefix)}")
+                     f"范围外 {a.get('outOfScopeFlowId') or config.acxd_out_of_scope_flow_id(cfg.name_prefix)}，"
+                     f"fallback {a.get('fallbackFlowId') or config.acxd_fallback_flow_id(cfg.name_prefix)}")
         lines.append(f"  输入 guardrail: {config.acxd_guardrail_name(cfg.name_prefix)} "
                      f"({a.get('guardrailId') or '待创建'})")
         if a.get("buildId"):
@@ -2500,11 +2587,27 @@ def _preflight_acxd(cfg: Config, messages: dict, plan: _Plan):
             plan.warn(f"context variable {name} exists with schema.type={got} (expected "
                       f"{body['schema']['type']}); a real run does not modify it")
 
+    # A26: the dummy checkWaitTime Data request (written before the intake flow).
+    cwt_body = flowlib.check_wait_time_body(cfg.name_prefix)
+    write_artifact(out, "acxd_check_wait_time.json", cwt_body, secret)
+    cwt_id = cwt_body["dataRequestId"]
+    cwt_exists = any(d.get("dataRequestId") == cwt_id
+                     for d in _acxd_read(client.list_data_requests, "ListDataRequests"))
+    if cwt_exists:
+        owner = check_data_request_owned(client, cfg, cwt_id)
+        if owner == APP_FORCED:
+            plan.warn(f"ACXD data request {cwt_id} was not created by this script; a real run overwrites it "
+                      f"because of {OVERWRITE_FLAG}")
+        elif owner == APP_MISSING:
+            cwt_exists = False
+    plan.write("acxd", "UpdateDataRequest" if cwt_exists else "CreateDataRequest", cwt_id)
     flow_body = build_flow_body(cfg, flowlib.render_acxd_flow(cfg.language, messages, cfg.name_prefix))
     oos_body = build_out_of_scope_flow_body(cfg, flowlib.render_out_of_scope_flow(cfg.language, messages))
+    fb_body = build_fallback_flow_body(cfg, flowlib.render_fallback_flow(cfg.language, messages))
     listed = {f.get("flowId") for f in _acxd_read(client.list_flows, "ListFlows")}
     for body, artifact, key in ((flow_body, "acxd_flow.json", "flow"),
-                                (oos_body, "acxd_out_of_scope_flow.json", "oosflow")):
+                                (oos_body, "acxd_out_of_scope_flow.json", "oosflow"),
+                                (fb_body, "acxd_fallback_flow.json", "fbflow")):
         write_artifact(out, artifact, body, secret)
         fid = body["flowId"]
         exists = fid in listed
@@ -2541,13 +2644,15 @@ def _preflight_acxd(cfg: Config, messages: dict, plan: _Plan):
         app_id, app_name = cfg.application_id, existing_app.get("name")
         write_artifact(out, "acxd_application_before.json", redact(existing_app), secret)
         write_artifact(out, "acxd_application.json",
-                       build_reuse_application_patch(existing_app, flow_id, oos_body["flowId"], guardrail_ref), secret)
+                       build_reuse_application_patch(existing_app, flow_id, oos_body["flowId"], guardrail_ref,
+                                                     fb_body["flowId"]), secret)
         welcome_key = config.DEFAULT_FLOWS_WIRE_NAMES["welcome"]
         previous = (((existing_app.get("settings") or {}).get("defaultFlows") or {}).get(welcome_key)
                     or {}).get("flowId")
         plan.write("acxd", "UpdateApplication", f"{app_name} ({app_id})")
         plan.warn(f"reuse mode changes the existing application {app_name} ({app_id}): flows {flow_id} / "
-                  f"{oos_body['flowId']} and guardrail {gname} are added, {welcome_key} {previous} -> {flow_id}, "
+                  f"{oos_body['flowId']} / {fb_body['flowId']} and guardrail {gname} are added, {welcome_key} "
+                  f"{previous} -> {flow_id}, {config.DEFAULT_FLOWS_WIRE_NAMES['fallback']} -> {fb_body['flowId']}, "
                   f"and its {cfg.environment} deployment will be replaced")
     else:
         app_name = config.acxd_app_name(cfg.name_prefix)
@@ -2791,7 +2896,8 @@ def prefix_resource_marks(cfg: Config, connect_client=None, target: ConnectTarge
         client = AcxdClient(cfg.acxd_endpoint, cfg.api_key, cfg.workspace_id, sleep=lambda s: time.sleep(s),
                             read_only=True)
         for key, flow_id in (("flow", config.acxd_flow_id(cfg.name_prefix)),
-                             ("oosflow", config.acxd_out_of_scope_flow_id(cfg.name_prefix))):
+                             ("oosflow", config.acxd_out_of_scope_flow_id(cfg.name_prefix)),
+                             ("fbflow", config.acxd_fallback_flow_id(cfg.name_prefix))):
             try:
                 exists = any(f.get("flowId") == flow_id for f in client.list_flows())
                 marks[key] = mark(exists)

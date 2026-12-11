@@ -1,0 +1,24 @@
+{
+  "nodes": {
+    "c0d0f1a0-0000-4000-8000-000000000001": {
+      "nodeId": "c0d0f1a0-0000-4000-8000-000000000001",
+      "type": "start",
+      "messages": [],
+      "modalities": {},
+      "metadata": {"name": "Start", "stateModifications": []},
+      "childNodes": [{"nodeId": "c0d0f1a0-0000-4000-8000-000000000002", "name": "", "conditions": []}],
+      "canvasMetadata": {"x": 0, "y": 0}
+    },
+    "c0d0f1a0-0000-4000-8000-000000000002": {
+      "nodeId": "c0d0f1a0-0000-4000-8000-000000000002",
+      "type": "escalate",
+      "messages": [{"messageId": "c0d0f1a0-0000-4000-8000-000000000102", "type": "text", "body": "{{MSG_FALLBACK}}", "skipTranslation": false, "metadata": {}}],
+      "modalities": {},
+      "metadata": "{{FALLBACK_ESCALATE_METADATA}}",
+      "childNodes": [
+        {"name": "", "conditions": [{"left": {"type": "node_status"}, "operator": "eq", "right": {"type": "constant", "value": "continuation"}}]}
+      ],
+      "canvasMetadata": {"x": 0, "y": 250}
+    }
+  }
+}

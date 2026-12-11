@@ -9,6 +9,12 @@ set-context) that the Connect flows consume.  The outOfScope exit must reach an 
 sets ServiceType to the out-of-scope value, and the inbound flow must disconnect that value.
 The input guardrail must route every rule to the out-of-scope flow, which must end the same way,
 and the application must contain that flow and reference the guardrail.
+Every escalate node must carry a message (an escalate without one raised NoMessages in a live
+conversation and the platform's English fallback took over), and the application's ACXD.Fallback
+default flow must be our fallback flow, ending in an escalate node.
+When the journey prompt names the checkWaitTime tool, the journey must carry that dataRequest tool and
+acxd_check_wait_time.json must be the inline-static Data request it points at (without it the model
+invented callbackAvailable in a live conversation).
 
 Deliberately does NOT import flowlib or config, so it cannot share their bugs.
 
@@ -25,6 +31,8 @@ FIELDS = ("ServiceType", "ProductCategory", "DeviceName")
 # outOfScope exit of the Generative Journey and the ServiceType its escalate node writes.
 OUT_OF_SCOPE_EXIT = "outOfScope"
 OUT_OF_SCOPE_VALUE = "サービス範囲外"
+# Tool name the journey prompt calls before offering SMS / operator / callback.
+CHECK_WAIT_TIME = "checkWaitTime"
 EXPECTED_ATTRIBUTES = {f: f"$.AgenticCX.ContextVariables.{f}" for f in FIELDS}
 # Caller details from Customer Profiles, shown first in the screen pop.
 CUSTOMER_FIELDS = ("CustomerName", "CustomerPhone", "CustomerEmail")
@@ -213,6 +221,10 @@ def check_acxd_structure(name, body, problems):
                 problems.append(f"{name}: node {key} child -> missing {c.get('nodeId')}")
     if starts != 1:
         problems.append(f"{name}: expected exactly 1 start node, found {starts}")
+    for key, node in nodes.items():
+        if node.get("type") == "escalate" and not any(
+                isinstance(m, dict) and str(m.get("body") or "").strip() for m in node.get("messages") or []):
+            problems.append(f"{name}: escalate node {key} has no message (NoMessages at run time)")
     if "{{" in json.dumps(body, ensure_ascii=False):
         problems.append(f"{name}: residual '{{{{' placeholder")
     return nodes
@@ -260,6 +272,58 @@ def check_guardrail_chain(loaded, problems):
         problems.append(f"{app_name}: flows do not contain {oos_id}")
     if not ((app.get("settings") or {}).get("guardrails")):
         problems.append(f"{app_name}: settings.guardrails is empty")
+    check_fallback(loaded, app, problems)
+
+
+def check_wait_time_tool(loaded, problems):
+    """A journey prompt that calls checkWaitTime needs the tool and its inline-static Data request."""
+    name = "acxd_flow.json"
+    for key, node in (loaded[name].get("nodes") or {}).items():
+        if node.get("type") != "generative_journey":
+            continue
+        gj = (node.get("metadata") or {}).get("generativeJourney") or {}
+        if CHECK_WAIT_TIME not in (gj.get("prompt") or ""):
+            continue
+        tools = [t.get("dataRequest") or {} for t in gj.get("tools") or [] if t.get("type") == "dataRequest"]
+        match = [t for t in tools if t.get("toolName") == CHECK_WAIT_TIME]
+        if not match:
+            problems.append(f"{name}: generative_journey {key} prompt calls {CHECK_WAIT_TIME} but has no such tool")
+            continue
+        dr_name = "acxd_check_wait_time.json"
+        dr = loaded.get(dr_name)
+        if dr is None:
+            problems.append(f"{dr_name}: missing")
+            continue
+        if match[0].get("dataRequestId") != dr.get("dataRequestId"):
+            problems.append(f"{name}: tool {CHECK_WAIT_TIME} -> {match[0].get('dataRequestId')!r} != "
+                            f"{dr_name} {dr.get('dataRequestId')!r}")
+        hook = dr.get("webhook") or {}
+        if hook.get("implementation") != "inline-static":
+            problems.append(f"{dr_name}: webhook.implementation {hook.get('implementation')!r} != 'inline-static'")
+        try:
+            response = json.loads(hook.get("code") or "")
+        except ValueError:
+            response = None
+        if not isinstance(response, dict) or not isinstance(response.get("callbackAvailable"), bool):
+            problems.append(f"{dr_name}: webhook.code must be JSON with a boolean callbackAvailable")
+
+
+def check_fallback(loaded, app, problems):
+    """ACXD.Fallback points at our fallback flow, which is in the app and ends in an escalate."""
+    fb_name, app_name = "acxd_fallback_flow.json", "acxd_application.json"
+    if fb_name not in loaded:
+        problems.append(f"{fb_name}: missing")
+        return
+    fb = loaded[fb_name]
+    nodes = check_acxd_structure(fb_name, fb, problems) or {}
+    if not any(n.get("type") == "escalate" for n in nodes.values()):
+        problems.append(f"{fb_name}: no escalate node")
+    fb_id = fb.get("flowId")
+    target = (((app.get("settings") or {}).get("defaultFlows") or {}).get("ACXD.Fallback") or {}).get("flowId")
+    if target != fb_id:
+        problems.append(f"{app_name}: settings.defaultFlows ACXD.Fallback {target!r} != {fb_id!r}")
+    if not any(isinstance(f, dict) and f.get("flowId") == fb_id for f in app.get("flows") or []):
+        problems.append(f"{app_name}: flows do not contain {fb_id}")
 
 
 def model_types(obj):
@@ -352,6 +416,7 @@ def main(argv):
             problems.append(f"{name}: missing")
     if "acxd_flow.json" in loaded:
         check_acxd_flow("acxd_flow.json", loaded["acxd_flow.json"], problems)
+        check_wait_time_tool(loaded, problems)
     else:
         problems.append("acxd_flow.json: missing")
     check_guardrail_chain(loaded, problems)

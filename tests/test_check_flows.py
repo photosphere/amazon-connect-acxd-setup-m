@@ -100,12 +100,12 @@ ACXD = {"nodes": {
     "n5": {"nodeId": "n5", "type": "generative_text",
            "metadata": {"generativeText": {"name": FIELDS[2], "modelType": HAIKU, "prompt": "p"}},
            "childNodes": [{"nodeId": "n6"}]},
-    "n8": {"nodeId": "n8", "type": "escalate",
+    "n8": {"nodeId": "n8", "type": "escalate", "messages": [{"messageId": "m8", "body": "oos"}],
            "metadata": {"stateModifications": [
                {"type": "context", "name": FIELDS[0], "modification": "set",
                 "value": {"type": "constant", "value": OUT_OF_SCOPE}}]},
            "childNodes": [CONT]},
-    "n6": {"nodeId": "n6", "type": "escalate",
+    "n6": {"nodeId": "n6", "type": "escalate", "messages": [{"messageId": "m6", "body": "bye"}],
            "metadata": {"stateModifications": [
                {"type": "context", "name": f, "modification": "set",
                 "value": {"type": "constant", "value": "{" + f + ":NLX.Local}"}} for f in FIELDS]},
@@ -124,17 +124,26 @@ GUARDRAIL = {"name": "XInputGuardrail", "trigger": "input", "modelType": HAIKU, 
      "enforcement": copy.deepcopy(ROUTE)},
     {"name": "OtherBrand", "detection": {"method": "keyword", "keywords": ["k"]}, "enforcement": copy.deepcopy(ROUTE)},
 ]}
-APP = {"flows": [{"flowId": "XIntake"}, {"flowId": "XOutOfScope"}],
-       "settings": {"guardrails": [{"guardrailId": "G1"}]}}
+# The application's ACXD.Fallback default flow: start -> escalate with an apology.
+FALLBACK = {"flowId": "XFallback", "nodes": {
+    "f1": {"nodeId": "f1", "type": "start", "childNodes": [{"nodeId": "f2"}]},
+    "f2": {"nodeId": "f2", "type": "escalate", "messages": [{"messageId": "mf", "body": "sorry"}],
+           "metadata": {"stateModifications": []}, "childNodes": [CONT]},
+}}
+APP = {"flows": [{"flowId": "XIntake"}, {"flowId": "XOutOfScope"}, {"flowId": "XFallback"}],
+       "settings": {"guardrails": [{"guardrailId": "G1"}],
+                    "defaultFlows": {"ACXD.Welcome": {"flowId": "XIntake"}, "ACXD.Fallback": {"flowId": "XFallback"}}}}
 
 
 class CheckFlowsTests(unittest.TestCase):
     def run_checker(self, inbound=INBOUND, screenpop=SCREENPOP, acxd=ACXD, extra=None, oos=OOS, guardrail=GUARDRAIL,
-                    app=APP):
+                    app=APP, fallback=FALLBACK, check_wait_time=None):
         with tempfile.TemporaryDirectory() as tmp:
             for name, obj in (("inbound_acxd_flow.json", inbound), ("screenpop_flow.json", screenpop),
                               ("acxd_flow.json", acxd), ("acxd_out_of_scope_flow.json", oos),
-                              ("acxd_guardrail.json", guardrail), ("acxd_application.json", app)):
+                              ("acxd_guardrail.json", guardrail), ("acxd_application.json", app),
+                              ("acxd_fallback_flow.json", fallback),
+                              ("acxd_check_wait_time.json", check_wait_time)):
                 if obj is None:
                     continue
                 with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
@@ -362,6 +371,65 @@ class CheckFlowsTests(unittest.TestCase):
         r = self.run_checker(guardrail=None)
         self.assertEqual(r.returncode, 1)
         self.assertIn("acxd_guardrail.json: missing", r.stdout)
+
+    def test_escalate_needs_message(self):
+        # Live conversation 78664ff6: an escalate without messages raised NoMessages.
+        for flow, node, kw in ((ACXD, "n6", "acxd"), (OOS, "o2", "oos"), (FALLBACK, "f2", "fallback")):
+            bad = copy.deepcopy(flow)
+            bad["nodes"][node]["messages"] = []
+            r = self.run_checker(**{kw: bad})
+            self.assertEqual(r.returncode, 1, kw)
+            self.assertIn(f"escalate node {node} has no message", r.stdout)
+        blank = copy.deepcopy(ACXD)
+        blank["nodes"]["n6"]["messages"] = [{"messageId": "m6", "body": "  "}]
+        self.assertEqual(self.run_checker(acxd=blank).returncode, 1)
+
+    def test_fallback_flow(self):
+        r = self.run_checker(fallback=None)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("acxd_fallback_flow.json: missing", r.stdout)
+        no_default = copy.deepcopy(APP)
+        del no_default["settings"]["defaultFlows"]["ACXD.Fallback"]
+        r = self.run_checker(app=no_default)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("ACXD.Fallback None != 'XFallback'", r.stdout)
+        not_in_app = copy.deepcopy(APP)
+        not_in_app["flows"] = not_in_app["flows"][:2]
+        r = self.run_checker(app=not_in_app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("flows do not contain XFallback", r.stdout)
+        no_escalate = copy.deepcopy(FALLBACK)
+        no_escalate["nodes"]["f2"]["type"] = "basic"
+        no_escalate["nodes"]["f2"]["childNodes"] = []
+        r = self.run_checker(fallback=no_escalate)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("acxd_fallback_flow.json: no escalate node", r.stdout)
+
+    def test_check_wait_time_tool(self):
+        def with_prompt(tools):
+            a = copy.deepcopy(ACXD)
+            gj = a["nodes"]["n2"]["metadata"]["generativeJourney"]
+            gj["prompt"] = "checkWaitTime ツールを呼び出してください"
+            gj["tools"] = tools
+            return a
+        tool = {"type": "dataRequest", "dataRequest": {"type": "custom", "dataRequestId": "XCheckWaitTime",
+                                                         "toolName": "checkWaitTime"}}
+        dr = {"dataRequestId": "XCheckWaitTime",
+              "webhook": {"implementation": "inline-static", "code": '{"callbackAvailable": false}'}}
+        self.assertEqual(self.run_checker(acxd=with_prompt([tool]), check_wait_time=dr).returncode, 0)
+        r = self.run_checker(acxd=with_prompt([]), check_wait_time=dr)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("prompt calls checkWaitTime but has no such tool", r.stdout)
+        r = self.run_checker(acxd=with_prompt([tool]))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("acxd_check_wait_time.json: missing", r.stdout)
+        bad = copy.deepcopy(dr)
+        bad["webhook"]["code"] = '{"callbackAvailable": "no"}'
+        r = self.run_checker(acxd=with_prompt([tool]), check_wait_time=bad)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("boolean callbackAvailable", r.stdout)
+        # A prompt that never mentions the tool needs neither.
+        self.assertEqual(self.run_checker().returncode, 0)
 
     def test_invalid_json_file(self):
         self.assertEqual(self.run_checker(extra={"broken.json": "{"}).returncode, 1)

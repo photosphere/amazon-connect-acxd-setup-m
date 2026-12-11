@@ -31,6 +31,8 @@ SCREENPOP_TEMPLATE = "flows/screenpop_flow.json"
 ACXD_TEMPLATE = "acxd/acxd_flow.json"
 # Route target of the input guardrail: start -> escalate (out-of-scope message, ServiceType constant).
 OUT_OF_SCOPE_TEMPLATE = "acxd/out_of_scope_flow.json"
+# The application's ACXD.Fallback default flow: start -> escalate (Japanese apology), A25.
+FALLBACK_TEMPLATE = "acxd/fallback_flow.json"
 MESSAGES_FILE = "acxd/messages.json"
 FALLBACK_FRAGMENT = "flows/fragments/agentic_cx_action.unverified.json"
 
@@ -78,10 +80,19 @@ TEMPLATE_PLACEHOLDERS = {
     }),
     ACXD_TEMPLATE: frozenset({
         "MSG_WELCOME", "MSG_RETRY", "MSG_OUT_OF_SCOPE", "JOURNEY_NAME", "GENERATIVE_JOURNEY",
-        *config.GT_PLACEHOLDERS, "ESCALATE_NODE_METADATA", "OUT_OF_SCOPE_ESCALATE_METADATA",
+        *config.GT_PLACEHOLDERS, "OUT_OF_SCOPE_ESCALATE_METADATA",
+        *(f"MSG_CLOSING_{k.upper()}" for k in config.CLOSING_ESCALATE_NAMES),
+        *(f"ESCALATE_{k.upper()}_METADATA" for k in config.CLOSING_ESCALATE_NAMES if k != "operator"),
+        "ESCALATE_NODE_METADATA",  # the "operator" closing node EscalateToAgent
     }),
     OUT_OF_SCOPE_TEMPLATE: frozenset({"MSG_OUT_OF_SCOPE", "OUT_OF_SCOPE_ESCALATE_METADATA"}),
+    FALLBACK_TEMPLATE: frozenset({"MSG_FALLBACK", "FALLBACK_ESCALATE_METADATA"}),
 }
+
+
+def closing_metadata_placeholder(key: str) -> str:
+    """Template placeholder of the metadata of closing escalate node `key` (A24)."""
+    return "ESCALATE_NODE_METADATA" if key == "operator" else f"ESCALATE_{key.upper()}_METADATA"
 
 # messages.json[lang]["acxd"] key -> placeholder name (spoken basic / escalate messages).
 ACXD_MESSAGE_KEYS = {
@@ -467,7 +478,7 @@ def render_acxd_flow(lang: str, messages: dict, prefix: str, model_type: str | N
         "prompt": render_message(msgs["journey_prompt"]),
         "exitConditions": [{"name": name, "prompt": render_message(msgs[GJ_EXIT_PROMPT_KEYS[name]])}
                            for name in config.GJ_EXIT_CONDITION_NAMES],
-        "tools": [],
+        "tools": [check_wait_time_tool(prefix)],
     }
     # A3 / A6: one generative_text per field (ServiceType, ProductCategory, DeviceName); its output is
     # the local variable <field>.
@@ -478,11 +489,14 @@ def render_acxd_flow(lang: str, messages: dict, prefix: str, model_type: str | N
             "prompt": render_message(msgs["extract"][field]),
             **copy.deepcopy(config.GENERATIVE_TEXT_SETTINGS),
         }
-    # A4 / A20: the escalate node copies the locals into the workspace context variables.
-    ctx["ESCALATE_NODE_METADATA"] = {
-        **copy.deepcopy(config.ESCALATE_NODE_METADATA),
-        "stateModifications": [config.state_mod_set_context(f) for f in config.FIELDS],
-    }
+    # A4 / A20 / A24: every closing escalate node plays its fixed closing message and copies the locals
+    # into the workspace context variables.
+    for key, name in config.CLOSING_ESCALATE_NAMES.items():
+        ctx[f"MSG_CLOSING_{key.upper()}"] = render_message(msgs["closing"][key])
+        ctx[closing_metadata_placeholder(key)] = {
+            **(copy.deepcopy(config.ESCALATE_NODE_METADATA) if key == "operator" else {"name": name}),
+            "stateModifications": [config.state_mod_set_context(f) for f in config.FIELDS],
+        }
     # outOfScope exit: no extraction, ServiceType is the fixed out-of-scope value.
     ctx["OUT_OF_SCOPE_ESCALATE_METADATA"] = out_of_scope_escalate_metadata()
     nodes = render_template(load_template(ACXD_TEMPLATE), ctx)["nodes"]
@@ -494,6 +508,41 @@ def render_acxd_flow(lang: str, messages: dict, prefix: str, model_type: str | N
                 node.setdefault("metadata", {})["voiceSettings"] = copy.deepcopy(voice)
     validate_acxd_flow(nodes, model)
     return nodes
+
+
+def check_wait_time_tool(prefix: str) -> dict:
+    """A26: the Generative Journey tool that calls the dummy checkWaitTime Data request."""
+    return {
+        "type": "dataRequest",
+        "prompt": config.CHECK_WAIT_TIME_TOOL_PROMPT,
+        "dataRequest": {
+            "type": "custom",
+            "dataRequestId": config.acxd_check_wait_time_id(prefix),
+            "toolName": config.CHECK_WAIT_TIME_TOOL_NAME,
+            "payload": {},
+            "params": {},
+            "headers": {},
+        },
+    }
+
+
+def check_wait_time_body(prefix: str) -> dict:
+    """A26: CreateDataRequest body of the dummy checkWaitTime: an inline-static webhook that always
+    returns config.CHECK_WAIT_TIME_RESPONSE (webhook.code is the response as JSON text)."""
+    properties = {k: {"type": "boolean" if isinstance(v, bool) else "string", "isSensitive": False}
+                  for k, v in config.CHECK_WAIT_TIME_RESPONSE.items()}
+    return {
+        "dataRequestId": config.acxd_check_wait_time_id(prefix),
+        "type": "object",
+        "webhook": {"implementation": "inline-static",
+                    "code": json.dumps(config.CHECK_WAIT_TIME_RESPONSE),
+                    "sendContext": True},
+        "requestSchema": {"type": "object", "properties": {}, "isSensitive": False},
+        "responseSchema": {"type": "object", "properties": properties, "isSensitive": False},
+        "sensitive": False,
+        "description": config.CHECK_WAIT_TIME_DESCRIPTION,
+        "metadata": copy.deepcopy(config.FLOW_METADATA),
+    }
 
 
 def out_of_scope_escalate_metadata() -> dict:
@@ -510,6 +559,15 @@ def render_out_of_scope_flow(lang: str, messages: dict) -> dict:
     ctx = {"MSG_OUT_OF_SCOPE": render_message(messages[lang]["acxd"]["out_of_scope"]),
            "OUT_OF_SCOPE_ESCALATE_METADATA": out_of_scope_escalate_metadata()}
     nodes = render_template(load_template(OUT_OF_SCOPE_TEMPLATE), ctx)["nodes"]
+    validate_acxd_flow(nodes)
+    return nodes
+
+
+def render_fallback_flow(lang: str, messages: dict) -> dict:
+    """`nodes` of the <prefix>Fallback flow, the application's ACXD.Fallback default flow (A25)."""
+    ctx = {"MSG_FALLBACK": render_message(messages[lang]["acxd"]["fallback"]),
+           "FALLBACK_ESCALATE_METADATA": copy.deepcopy(config.ESCALATE_FALLBACK_METADATA)}
+    nodes = render_template(load_template(FALLBACK_TEMPLATE), ctx)["nodes"]
     validate_acxd_flow(nodes)
     return nodes
 

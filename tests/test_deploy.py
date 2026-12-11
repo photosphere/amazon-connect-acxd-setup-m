@@ -41,7 +41,9 @@ ENV_VARS = ("ACXD_API_KEY", "ACXD_WORKSPACE_ID", "ACXD_REGION", "ACXD_ENDPOINT",
             "CONNECT_INSTANCE_ID", "CONNECT_INSTANCE_ARN", "CONNECT_QUEUE_ARN", "CONNECT_QUEUE_NAME",
             "ACXD_DEPLOYMENT_ALIAS", "NAME_PREFIX", "AWS_ACCESS_KEY_ID",
             "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE")
-DRY_FILES = {"acxd_context_variables.json", "acxd_flow.json", "acxd_out_of_scope_flow.json", "acxd_guardrail.json",
+DRY_FILES = {"acxd_context_variables.json", "acxd_check_wait_time.json", "acxd_flow.json",
+             "acxd_out_of_scope_flow.json",
+             "acxd_fallback_flow.json", "acxd_guardrail.json",
              "acxd_application.json", "acxd_build.json",
              "acxd_deployment.json", "screenpop_flow.json", "inbound_acxd_flow.json", "deploy_state.json"}
 
@@ -118,6 +120,8 @@ class FakeAcxd:
         self.workspaces = [{"workspaceId": WS, "name": "ws1"}]
         self.workspaces_error = None
         self.cvars, self.flows, self.apps, self.deps = [], [], [], []
+        self.data_requests = []  # GET /sdk/data-requests items (dataRequestId, metadata)
+        self.data_request_patches = []
         self.flow_nodes_mode = "same"
         self.build_statuses = ["PENDING", "BUILT"]  # B1
         self.build_plan = {}  # buildId -> statuses for B2, B3, ... (default BUILT)
@@ -178,6 +182,21 @@ class FakeAcxd:
             if not any(f.get("flowId") == flow_id for f in self.flows):
                 raise http_error(404, "ResourceNotFoundException")
             return FakeResp(200, {"flowId": flow_id, "metadata": self.flow_metadata})
+        if path == "/sdk/data-requests":  # A26: dummy checkWaitTime
+            if method == "GET":
+                return FakeResp(200, {"items": copy.deepcopy(self.data_requests)})
+            self.data_requests.append({"dataRequestId": body["dataRequestId"],
+                                       "metadata": copy.deepcopy(body.get("metadata"))})
+            return FakeResp(201, body)
+        if path.startswith("/sdk/data-requests/"):
+            did = urllib.parse.unquote(path.rsplit("/", 1)[1])
+            found = [d for d in self.data_requests if d["dataRequestId"] == did]
+            if not found:
+                raise http_error(404, "ResourceNotFoundException")
+            if method == "PATCH":
+                self.data_request_patches.append(body)
+                return FakeResp(200, {**body, "dataRequestId": did})
+            return FakeResp(200, copy.deepcopy(found[0]))
         if path == "/sdk/guardrails":
             if method == "GET":
                 return FakeResp(200, {"items": self.guardrails})
@@ -323,7 +342,7 @@ class DryRunTests(unittest.TestCase):
             self.assertIsNone(st["acxd"]["flowNodeIdsRemapped"])
             self.assertEqual((state.read_text(), state.stat().st_mtime), before)
             app = load(tmp, "dry-run", "acxd_application.json")
-            self.assertEqual(list(app["settings"]["defaultFlows"]), ["ACXD.Welcome"])
+            self.assertEqual(list(app["settings"]["defaultFlows"]), ["ACXD.Welcome", "ACXD.Fallback"])
             self.assertNotIn("conversationTTL", app["settings"])
             self.assertNotIn("thresholds", app["settings"])
             expected_ls = [{"languageCode": "ja-JP", "useLex3pAsr": False}]
@@ -540,7 +559,7 @@ class AcxdPhaseTests(unittest.TestCase):
             self.assertEqual((a["applicationId"], a["buildId"], a["deploymentId"], a["deploymentAlias"]),
                              ("APP1", "B1", "D1", "ALIAS1"))
             self.assertIs(a["flowNodeIdsRemapped"], False)
-            self.assertEqual(st["completedSteps"], list(deploy.STEP_NAMES[:7]))
+            self.assertEqual(st["completedSteps"], list(deploy.STEP_NAMES[:9]))
             self.assertGreaterEqual(fake.count("GET", "/sdk/applications/APP1/builds/B1"), 2)
             self.assertEqual(fake.count("GET", "/sdk/applications/APP1/deployments/D1"), 1)
             self.assertEqual(fake.count("POST", "/sdk/context-variables"), len(config.FIELDS))
@@ -636,9 +655,9 @@ class AcxdPhaseTests(unittest.TestCase):
             code, _, err = self.run_acxd(fake, tmp)
         self.assertEqual(code, 0, err)
         self.assertEqual(fake.count("PATCH", "/sdk/flows/AgenticCareIntake"), 1)
-        # Only the (new) out-of-scope route flow is created.
+        # Only the (new) out-of-scope route flow and fallback flow are created.
         self.assertEqual([b["flowId"] for m, p, b in fake.bodies if m == "POST" and p == "/sdk/flows"],
-                         ["AgenticCareOutOfScope"])
+                         ["AgenticCareOutOfScope", "AgenticCareFallback"])
         self.assertEqual(fake.count("GET", "/sdk/flows/AgenticCareIntake"), 2)  # precheck + before PATCH
 
     def test_guardrail_created_and_attached(self):
@@ -648,10 +667,10 @@ class AcxdPhaseTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             st = load(tmp, "deploy_state.json")
         writes = [(m, p) for m, p, _ in fake.bodies if m in ("POST", "PATCH")]
-        # Both flows first (the guardrail routes to the out-of-scope flow), then the guardrail, then the app.
+        # All three flows first (the guardrail routes to the out-of-scope flow), then the guardrail, then the app.
         n = len(config.FIELDS)
-        self.assertEqual(writes[:n + 4], [("POST", "/sdk/context-variables")] * n + [
-            ("POST", "/sdk/flows"), ("POST", "/sdk/flows"), ("POST", "/sdk/guardrails"),
+        self.assertEqual(writes[:n + 6], [("POST", "/sdk/context-variables")] * n + [
+            ("POST", "/sdk/data-requests"), ("POST", "/sdk/flows"), ("POST", "/sdk/flows"), ("POST", "/sdk/flows"), ("POST", "/sdk/guardrails"),
             ("POST", "/sdk/applications")])
         guardrail = [b for m, p, b in fake.bodies if m == "POST" and p == "/sdk/guardrails"][0]
         self.assertEqual((guardrail["name"], guardrail["trigger"]), ("AgenticCareInputGuardrail", "input"))
@@ -659,8 +678,45 @@ class AcxdPhaseTests(unittest.TestCase):
                          [("Religion", "llmJudge"), ("OtherBrand", "keyword")])
         app = [b for m, p, b in fake.bodies if m == "POST" and p == "/sdk/applications"][0]
         self.assertEqual(app["settings"]["guardrails"], [{"guardrailId": "G1"}])
-        self.assertEqual(app["flows"], [{"flowId": "AgenticCareIntake"}, {"flowId": "AgenticCareOutOfScope"}])
-        self.assertEqual((st["acxd"]["guardrailId"], st["acxd"]["outOfScopeFlowId"]), ("G1", "AgenticCareOutOfScope"))
+        self.assertEqual(app["flows"], [{"flowId": "AgenticCareIntake"}, {"flowId": "AgenticCareOutOfScope"},
+                                        {"flowId": "AgenticCareFallback"}])
+        # A25: our Japanese fallback flow is the application's ACXD.Fallback default flow.
+        self.assertEqual(app["settings"]["defaultFlows"], {"ACXD.Welcome": {"flowId": "AgenticCareIntake"},
+                                                           "ACXD.Fallback": {"flowId": "AgenticCareFallback"}})
+        self.assertEqual((st["acxd"]["guardrailId"], st["acxd"]["outOfScopeFlowId"], st["acxd"]["fallbackFlowId"]),
+                         ("G1", "AgenticCareOutOfScope", "AgenticCareFallback"))
+
+    def test_check_wait_time_created_then_updated(self):  # A26
+        fake = FakeAcxd()
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, err = self.run_acxd(fake, tmp)
+            self.assertEqual(code, 0, err)
+            st = load(tmp, "deploy_state.json")
+        posts = [b for m, p, b in fake.bodies if m == "POST" and p == "/sdk/data-requests"]
+        self.assertEqual([b["dataRequestId"] for b in posts], ["AgenticCareCheckWaitTime"])
+        self.assertEqual(posts[0]["webhook"]["implementation"], "inline-static")
+        self.assertEqual(st["acxd"]["checkWaitTimeId"], "AgenticCareCheckWaitTime")
+        flow = [b for m, p, b in fake.bodies if m == "POST" and p == "/sdk/flows"][0]
+        gj = [n for n in flow["nodes"].values() if n["type"] == "generative_journey"][0]
+        self.assertEqual(gj["metadata"]["generativeJourney"]["tools"][0]["dataRequest"]["dataRequestId"],
+                         "AgenticCareCheckWaitTime")
+        # Second run: owned, so PATCHed in place (no duplicate POST).
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, err = self.run_acxd(fake, tmp)
+            self.assertEqual(code, 0, err)
+        self.assertEqual(fake.count("POST", "/sdk/data-requests"), 1)
+        self.assertEqual(fake.count("PATCH", "/sdk/data-requests/AgenticCareCheckWaitTime"), 1)
+        self.assertNotIn("dataRequestId", fake.data_request_patches[0])
+
+    def test_foreign_check_wait_time_stops(self):  # A26
+        fake = FakeAcxd()
+        fake.data_requests = [{"dataRequestId": "AgenticCareCheckWaitTime", "metadata": {"tags": []}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, err = self.run_acxd(fake, tmp)
+        self.assertEqual(code, 2, err)
+        self.assertIn("ACXD data request", err)
+        # Stopped by the read-only precheck: nothing at all was written.
+        self.assertEqual([(m, p) for m, p, _ in fake.bodies if m != "GET"], [])
 
     def test_owned_guardrail_is_updated(self):
         fake = FakeAcxd()
@@ -888,7 +944,7 @@ class ReuseApplicationTests(unittest.TestCase):
         self.assertEqual((a["applicationId"], a["applicationName"], a["previousWelcomeFlowId"]),
                          (REUSE_APP, "workshop1014", "Maintplink"))
         self.assertEqual(a["deploymentAlias"], "ALIAS1")
-        self.assertEqual(st["completedSteps"], list(deploy.STEP_NAMES[:7]))
+        self.assertEqual(st["completedSteps"], list(deploy.STEP_NAMES[:9]))
         self.assertTrue(any("Maintplink -> AgenticCareIntake" in m for m in logs.output))
         self.assertNotIn("SECRETVALUE", out + err)
 
@@ -941,10 +997,12 @@ class ReuseApplicationTests(unittest.TestCase):
             app = load(tmp, "dry-run", "acxd_application.json")
             st = load(tmp, "dry-run", "deploy_state.json")
             inbound = load(tmp, "dry-run", "inbound_acxd_flow.json")
-        self.assertEqual(app, {"flows": [{"flowId": "AgenticCareIntake"}, {"flowId": "AgenticCareOutOfScope"}],
+        self.assertEqual(app, {"flows": [{"flowId": "AgenticCareIntake"}, {"flowId": "AgenticCareOutOfScope"},
+                                         {"flowId": "AgenticCareFallback"}],
                                "settings": {"languageCode": "ja-JP", "languageCodes": ["ja-JP"],
                                             "guardrails": [{"guardrailId": deploy.DRYRUN_GUARDRAIL_ID}],
-                                            "defaultFlows": {"ACXD.Welcome": {"flowId": "AgenticCareIntake"}}}})
+                                            "defaultFlows": {"ACXD.Welcome": {"flowId": "AgenticCareIntake"},
+                                                             "ACXD.Fallback": {"flowId": "AgenticCareFallback"}}}})
         self.assertEqual(st["acxd"]["applicationId"], REUSE_APP)
         self.assertIs(st["acxd"]["applicationReused"], True)
         agentic = [a for a in inbound["Actions"] if a["Identifier"] == config.AGENTIC_CX_ACTION_ID][0]
@@ -1268,18 +1326,19 @@ class PreflightTests(unittest.TestCase):
             inbound = load(tmp, "preflight", "inbound_acxd_flow.json")
             files = {p.name for p in Path(tmp, "preflight").iterdir()}
         self.assertEqual(files, (DRY_FILES - {"deploy_state.json"}) | {"preflight_report.json"})
-        self.assertEqual(fake.calls, [("GET", "/sdk/context-variables"), ("GET", "/sdk/flows"),
-                                      ("GET", "/sdk/guardrails"), ("GET", "/sdk/applications")])
+        self.assertEqual(fake.calls, [("GET", "/sdk/context-variables"), ("GET", "/sdk/data-requests"),
+                                      ("GET", "/sdk/flows"), ("GET", "/sdk/guardrails"),
+                                      ("GET", "/sdk/applications")])
         self.assertEqual((report["schemaVersion"], report["preflight"], report["region"]), (1, True, "us-east-1"))
         self.assertEqual([(w["service"], w["operation"]) for w in report["plannedWrites"]], [
-            ("acxd", "CreateContextVariable")] * len(config.FIELDS) + [
-            ("acxd", "CreateFlow"), ("acxd", "CreateFlow"), ("acxd", "CreateGuardrail"),
+            ("acxd", "CreateContextVariable")] * len(config.FIELDS) + [("acxd", "CreateDataRequest"),
+            ("acxd", "CreateFlow"), ("acxd", "CreateFlow"), ("acxd", "CreateFlow"), ("acxd", "CreateGuardrail"),
             ("acxd", "CreateApplication"), ("acxd", "CreateApplicationBuild"),
             ("acxd", "CreateApplicationDeployment"), ("connect", "CreateContactFlow"),
             ("connect", "CreateContactFlow")])
-        self.assertEqual([w["target"] for w in report["plannedWrites"]][:len(config.FIELDS) + 4],
-                         list(config.FIELDS) + ["AgenticCareIntake", "AgenticCareOutOfScope", "AgenticCareInputGuardrail",
-                                                "AgenticCareSelfService"])
+        self.assertEqual([w["target"] for w in report["plannedWrites"]][:len(config.FIELDS) + 6],
+                         list(config.FIELDS) + ["AgenticCareCheckWaitTime", "AgenticCareIntake", "AgenticCareOutOfScope", "AgenticCareFallback",
+                                                "AgenticCareInputGuardrail", "AgenticCareSelfService"])
         self.assertEqual([w["target"] for w in report["plannedWrites"]][-2:],
                          ["AgenticCare ScreenPop Flow", "AgenticCare Inbound ACXD Flow"])
         r = report["resolved"]
@@ -1321,16 +1380,17 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(fake.app_patches, [])
         # ServiceType already exists (fake.cvars); ProductCategory and DeviceName are created.
         self.assertEqual([w["operation"] for w in report["plannedWrites"]], ["CreateContextVariable"] * 2 + [
-            "CreateFlow", "CreateFlow", "CreateGuardrail", "UpdateApplication",
+            "CreateDataRequest", "CreateFlow", "CreateFlow", "CreateFlow", "CreateGuardrail", "UpdateApplication",
             "CreateApplicationBuild", "UpdateApplicationDeployment", "UpdateContactFlowContent", "CreateContactFlow"])
-        self.assertIn("TESTALIAS02", report["plannedWrites"][7]["target"])
+        self.assertIn("TESTALIAS02", report["plannedWrites"][9]["target"])
         r = report["resolved"]
         self.assertEqual((r["applicationId"], r["applicationName"], r["deploymentAlias"], r["screenpopFlowId"]),
                          (REUSE_APP, "workshop1014", "TESTALIAS02", "sp"))
         self.assertEqual(before, workshop_app_ja())
         self.assertEqual(sent, deploy.build_reuse_application_patch(workshop_app_ja(), "AgenticCareIntake",
                                                                     "AgenticCareOutOfScope",
-                                                                    deploy.PREFLIGHT_GUARDRAIL_PENDING))
+                                                                    deploy.PREFLIGHT_GUARDRAIL_PENDING,
+                                                                    "AgenticCareFallback"))
         agentic = [a for a in inbound["Actions"] if a["Identifier"] == config.AGENTIC_CX_ACTION_ID][0]
         self.assertEqual(agentic["Parameters"]["AgentConfiguration"],
                          {"WorkspaceId": WS, "ApplicationId": REUSE_APP, "Alias": "TESTALIAS02"})
@@ -1927,7 +1987,7 @@ class TwoInputRunTests(unittest.TestCase):
         self.assertEqual((r["instanceArn"], r["instanceAccessUrl"], r["language"]),
                          (TARN, "https://inst1.my.connect.aws", "ja-JP"))
         self.assertEqual([w["operation"] for w in report["plannedWrites"]], ["CreateContextVariable"] * len(config.FIELDS) + [
-            "CreateFlow", "CreateFlow", "CreateGuardrail",
+            "CreateDataRequest", "CreateFlow", "CreateFlow", "CreateFlow", "CreateGuardrail",
             "CreateApplication", "CreateApplicationBuild", "CreateApplicationDeployment",
             "CreateContactFlow", "CreateContactFlow"])
         self.assertFalse(any("A11" in w for w in report["warnings"]))  # no fallback language to announce
@@ -1960,7 +2020,8 @@ class LanguageRejectionTests(unittest.TestCase):
         self.assertIn("请确认 ACXD 工作区已添加语言 ja-JP", err)
         flow_writes = [b for m, p, b in fake.bodies if p.startswith("/sdk/flows") and m in ("POST", "PATCH")]
         self.assertEqual([(b["flowId"], b["mainLanguageCode"]) for b in flow_writes],
-                         [("AgenticCareIntake", "ja-JP"), ("AgenticCareOutOfScope", "ja-JP")])
+                         [("AgenticCareIntake", "ja-JP"), ("AgenticCareOutOfScope", "ja-JP"),
+                          ("AgenticCareFallback", "ja-JP")])
         self.assertEqual(fake.count("POST", "/sdk/applications/APP1/builds"), 1)
         self.assertEqual(fake.count("POST", "/sdk/applications/APP1/deployments"), 0)
 
@@ -2608,7 +2669,8 @@ class NamePrefixTests(unittest.TestCase):
         stub_list(stub, EXISTING_FLOWS[:1])
         with mock.patch("urllib.request.urlopen", fake), stub:
             marks = deploy.prefix_resource_marks(cfg, client)
-        self.assertEqual(marks, {"flow": "将更新（覆盖）", "oosflow": "将新建", "guardrail": "将新建", "app": "将新建",
+        self.assertEqual(marks, {"flow": "将更新（覆盖）", "oosflow": "将新建", "fbflow": "将新建", "guardrail": "将新建",
+                                 "app": "将新建",
                                  "screenpop": "将更新（覆盖）", "inbound": "将新建"})
         self.assertEqual({m for m, _ in fake.calls}, {"GET"})
         # A failed list call only drops its marks.
@@ -2619,7 +2681,7 @@ class NamePrefixTests(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", fake), stub, self.assertLogs("deploy", "WARNING") as logs:
             marks = deploy.prefix_resource_marks(cfg, client)
         # Only the failed call (the first ListFlows) loses its mark.
-        self.assertEqual(marks, {"oosflow": "将新建", "guardrail": "将新建", "app": "将新建"})
+        self.assertEqual(marks, {"oosflow": "将新建", "fbflow": "将新建", "guardrail": "将新建", "app": "将新建"})
         self.assertTrue(any("ListFlows / GetFlow failed" in m for m in logs.output))
         self.assertTrue(any("ListContactFlows failed (AccessDeniedException)" in m for m in logs.output))
 

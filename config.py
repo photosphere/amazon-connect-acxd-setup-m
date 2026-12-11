@@ -94,6 +94,11 @@ def acxd_out_of_scope_flow_id(prefix: str) -> str:
     return f"{prefix}OutOfScope"
 
 
+def acxd_fallback_flow_id(prefix: str) -> str:
+    """Third ACXD flow: the application's default Fallback flow (settings.defaultFlows ACXD.Fallback)."""
+    return f"{prefix}Fallback"
+
+
 def acxd_guardrail_name(prefix: str) -> str:
     return f"{prefix}InputGuardrail"
 
@@ -332,6 +337,59 @@ ACXD_NODE_VOICE_SETTINGS = None
 # A20: metadata of the escalate node.  Add "sendContext": True if context
 # variables do not come back to Connect.
 ESCALATE_NODE_METADATA = {"name": "EscalateToAgent"}
+# A24: closing escalate nodes of the intake flow.  The Generative Journey's own words in its exit turn
+# are not played: in live conversation 78664ff6 (2026-12-10) AgentEnded carried the SMS notice, the
+# turn's NluResponded did not, and EscalateToAgent (no messages) raised NoMessages -> InternalServerError
+# -> the platform fallback flow (FallbackFlowNoTerminalNode, English error text).  So the journey exits
+# silently and every escalate node plays its own fixed closing message (messages.json acxd.closing.<key>).
+# key -> escalate node name; every node sets the same context variables (FIELDS).  "operator" is
+# EscalateToAgent, the default route.  acxd/acxd_flow.json routes ExtractDeviceName to these nodes:
+# System.gjConditionIndex == humanHandoff -> handoff, then on the local ServiceType (CLOSING_ROUTES),
+# otherwise operator.
+CLOSING_ESCALATE_NAMES = OrderedDict([
+    ("operator", ESCALATE_NODE_METADATA["name"]),
+    ("handoff", "EscalateHandoff"),
+    ("repair_sms", "EscalateRepairSms"),
+    ("inquiry_sms", "EscalateInquirySms"),
+    ("callback", "EscalateCallback"),
+    ("cancel", "EscalateCancel"),
+    ("reschedule", "EscalateReschedule"),
+])
+# Closing key -> (condition operator, ServiceType value) of its route in acxd/acxd_flow.json.  The values
+# are outputs of the ServiceType extraction (half-width '-').  Unverified on a live build: the operand
+# {"type": "local", "name": "ServiceType"} (SDK OperandType "local"; the console decodes it by name).
+CLOSING_ROUTES = OrderedDict([
+    ("repair_sms", ("eq", "修理受付-SMS")),
+    ("inquiry_sms", ("eq", "お問合せ-SMS")),
+    ("callback", ("suffix", "-Callback")),
+    ("cancel", ("eq", "修理キャンセル")),
+    ("reschedule", ("eq", "訪問日変更")),
+])
+# A26: dummy checkWaitTime tool.  The journey prompt calls checkWaitTime before offering SMS /
+# operator / callback; with no tool the model invented callbackAvailable (live conversation 752ea55d
+# offered callback without SMS for a refrigerator).  A workspace Data request <prefix>CheckWaitTime with
+# an inline-static webhook returns CHECK_WAIT_TIME_RESPONSE every time, and the Generative Journey
+# exposes it as a tool named CHECK_WAIT_TIME_TOOL_NAME.  callbackAvailable is False because the Connect
+# flow has no callback handling (a 修理受付-Callback contact is queued like any other); set it to True
+# only to exercise the callback branches (IVR-2 / IVR-6).
+# Shapes: workspace export data-requests/*.json (inline-static, webhook.code = JSON text) and the console
+# bundle's journey tool encoder {type: dataRequest, dataRequest: {type: custom, dataRequestId, toolName}}.
+CHECK_WAIT_TIME_TOOL_NAME = "checkWaitTime"
+CHECK_WAIT_TIME_RESPONSE = {"callbackAvailable": False}
+CHECK_WAIT_TIME_DESCRIPTION = "Dummy wait-time check: static callbackAvailable for the intake journey"
+CHECK_WAIT_TIME_TOOL_PROMPT = ("お客様にショートメッセージ・オペレーター・折り返しの選択肢を提示する前に必ず呼び出す。"
+                               "結果の callbackAvailable が true のときだけ折り返しを提示できる。")
+
+
+def acxd_check_wait_time_id(prefix: str) -> str:
+    """dataRequestId of the dummy checkWaitTime Data request (alphanumeric only)."""
+    return f"{prefix}CheckWaitTime"
+
+
+# A25: escalate node of the <prefix>Fallback flow (the application's ACXD.Fallback default flow).  Without
+# it the platform's own fallback ran (no terminal node, English "unforeseen technical issues").  Plays
+# messages.json acxd.fallback and escalates, so Connect queues the contact; context variables untouched.
+ESCALATE_FALLBACK_METADATA = {"name": "EscalateFallback", "stateModifications": []}
 # Escalate node of the outOfScope exit: plays the out-of-scope message and sets ServiceType to
 # OUT_OF_SCOPE_SERVICE_TYPE, so the Connect flow hangs up instead of queueing the contact.
 ESCALATE_OUT_OF_SCOPE_METADATA = {"name": "EscalateOutOfScope"}
@@ -425,6 +483,9 @@ ASSUMPTIONS = OrderedDict([
     ("A21", "ACXD 以语言原因拒绝时，错误信息或 build 失败详情中（去掉 language* 回显字段后）含 language / locale / ja-jp（config.LANGUAGE_FAILURE_KEYWORDS / LANGUAGE_ECHO_KEYS）"),
     ("A22", "已按实网流确认 GetCustomerProfile 的写法（_phone = $.CustomerEndpoint.Address，结果在 $.Customer.*）；ja-JP 姓名写作“姓 名”中间保留一个空格，因为两个引用紧挨着（无分隔符）在运行时是否解析未经验证（config.CUSTOMER_PROFILE_NAME_TOKENS / messages.json screenpop.customer.name_format）"),
     ("A23", "Guardrail 的 keyword 检测按子串匹配原始转写文本（大小写是否敏感未知，所以英文品牌名大小写都列出）；llmJudge 的 prompt 不需要输入占位符，threshold 0.8 未经实测（config.GUARDRAIL_RULES / GUARDRAIL_RELIGION_THRESHOLD）"),
+    ("A24", "Generative Journey 退出那一轮自己说的话不会播报（实网日志已确认），所以 Journey 静默退出，结束语由各 escalate 节点的固定消息播报；ExtractDeviceName 按条件 {type: local, name: ServiceType} 分到对应的 escalate 节点，这个条件写法未经实网 build 验证，不匹配时一律走 EscalateToAgent（config.CLOSING_ESCALATE_NAMES / CLOSING_ROUTES）"),
+    ("A26", "checkWaitTime 是工作区 Data request <前缀>CheckWaitTime（inline-static，固定返回 config.CHECK_WAIT_TIME_RESPONSE），以 toolName checkWaitTime 挂在 Generative Journey 的 tools 上；工具条目写法取自控制台前端代码，未经实网 build 验证"),
+    ("A25", "应用的 ACXD.Fallback 默认 flow 是 <前缀>Fallback（日语道歉 + escalate），替代平台自带、没有终止节点的英文 fallback（config.ESCALATE_FALLBACK_METADATA）"),
 ])
 
 # ---------------------------------------------------------------------------
